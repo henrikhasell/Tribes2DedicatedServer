@@ -1,0 +1,152 @@
+# Tribes 2 dedicated server in Docker
+
+A headless [Tribes 2](https://en.wikipedia.org/wiki/Tribes_2) (2001) dedicated server,
+running the stock Sierra build under Wine with the
+[TribesNEXT](https://www.tribesnext.com/) 2025 QOL preview patch applied, and the
+engine's telnet console exposed for administration.
+
+```sh
+docker run -d --name tribes2 \
+  -p 28000:28000/udp \
+  -p 127.0.0.1:2323:2323 \
+  -e SERVER_NAME="My Tribes 2 Server" \
+  -e MAP=Katabatic -e MISSION_TYPE=CTF \
+  -e TELNET_PASSWORD=secret \
+  henrikhasell/tribes2-dedicated-server:latest
+```
+
+The server hosts a mission on its own as soon as it boots — there is nothing to type.
+Give it a minute on first start; loading a mission is not fast.
+
+Contents of the image:
+
+| Piece | Source |
+|---|---|
+| Base game (build 25034) | <https://www.the-construct.net/downloads/tribes2/tribes2gsi.exe> |
+| QOL patch (2025-09-22) | <https://www.tribesnext.com/files/TribesNEXT_20250922_preview.exe> |
+
+## Configuration
+
+Everything is set through the environment. On every start the entrypoint writes
+`prefs/serverPrefs.cs` from these variables, so a container is fully described by its
+`docker run` flags and nothing needs to persist between restarts.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SERVER_NAME` | `Tribes 2 Dedicated Server` | Name in the server browser (`$Host::GameName`) |
+| `SERVER_INFO` | *(a one-liner)* | Description shown with the server |
+| `MOD` | `Classic` | Mod to launch; set to `""` for stock `base` |
+| `MAP` | `Katabatic` | Starting mission |
+| `MISSION_TYPE` | `CTF` | `CTF`, `DM`, `TeamHunters`, `CnH`, `Siege`, … |
+| `MAX_PLAYERS` | `32` | |
+| `GAME_PORT` | `28000` | UDP port the game binds (`$Host::Port`) |
+| `SERVER_PASSWORD` | *(empty)* | Password required to join |
+| `ADMIN_PASSWORD` | *(empty)* | In-game admin password |
+| `ADMIN_LIST` / `SUPER_ADMIN_LIST` | *(empty)* | Auto-admin these players on join |
+| `TIME_LIMIT` | `30` | Minutes per mission |
+| `BOTS_ENABLED` / `BOT_COUNT` | `0` / `2` | |
+| `TEAM_DAMAGE` | `0` | |
+| `TOURNAMENT_MODE` | `0` | |
+| `PURE_SERVER` | `0` | A modded server cannot be PURE |
+| `SERVER_PREFS_EXTRA` | *(empty)* | Raw TorqueScript appended to `serverPrefs.cs`, one statement per line — the escape hatch for the ~40 `$Host::` settings not listed here |
+| `TELNET_PORT` | `2323` | Console port |
+| `TELNET_PASSWORD` | *(generated)* | Full console access; generated and logged if unset |
+| `TELNET_LISTEN_PASSWORD` | `listen` | Read-only console access |
+| `TN_LOGIN` / `TN_PASSWORD` | *(empty)* | Boot via a TribesNEXT account instead of `-nologin` |
+| `EXTRA_ARGS` | *(empty)* | Extra `Tribes2.exe` switches |
+| `CLEAN_DSO` | `1` | Delete stale compiled scripts at start |
+
+Anything after the image name on `docker run` is passed to `Tribes2.exe` too.
+
+## The telnet console
+
+`-telnetParams` opens a TCP port that **evaluates arbitrary TorqueScript** — it is
+remote code execution on the container, and there is no transport security. Bind it to
+localhost (as the examples do) or to a private network, never to the internet. If
+`TELNET_PASSWORD` is unset a random one is generated and printed to the log, so no
+image ever ships with a known default.
+
+Connect with any telnet client, or use the non-interactive client from the
+[tribes2-modding skill](https://github.com/henrikhasell/tribes2-modding-skill):
+
+```sh
+python3 scripts/t2console.py --port 2323 --password secret \
+  'echo($Host::GameName);' 'echo($Host::Map);' 'echo($missionRunning);'
+
+# Change map without restarting the container:
+python3 scripts/t2console.py --port 2323 --password secret \
+  'CreateServer("Damnation", "CTF");' --until '$missionRunning'
+```
+
+`.github/scripts/t2check.py` in this repo is a self-contained version of the same
+protocol handling, used as the CI smoke test.
+
+## Building it yourself
+
+```sh
+docker build -t tribes2-dedicated-server .
+```
+
+Expect this to take a while: it downloads a 564 MB installer and drives two Windows
+installers under Wine. The finished image is around 3.5 GB. To iterate without
+re-downloading, serve a local copy of the installer and point the build at it:
+
+```sh
+docker build --build-arg BASE_INSTALLER_URL=http://192.168.1.10:8000/tribes2gsi.exe .
+```
+
+Other build args: `PATCH_URL`, `WINE_VERSION`, `WINEARCH`, `DEBIAN_TAG`.
+
+### Why the install is not just `setup.exe /S`
+
+`tribes2gsi.exe` is a Wise self-extractor wrapped around the retail CD image and its own
+`setup.exe`. The outer SFX swallows switches it doesn't recognise, so `/s` does **not**
+silence it — it unpacks to `%TEMP%\tempinstall` and launches the wizard anyway. The
+inner `setup.exe` *does* honour `/s`. Neither process exits on its own under Wine, so
+`docker/install-base-game.sh` runs the SFX far enough to unpack, kills it, drives the
+inner installer, then verifies the installed tree matches the unpacked one and that the
+build is 25034 — the version the patch expects.
+
+The TribesNEXT patcher is NSIS. Its silent modes are unreliable here and can leave the
+payload half-applied, so `docker/apply-tribesnext.sh` verifies the result against the
+files only the patcher ships and unpacks the payload with `7z` if anything is missing.
+
+## Notes on how the engine behaves
+
+Details worth knowing before changing the launch code — all of them verified against
+this build, most of them non-obvious:
+
+- **`-nologin` is what makes it boot.** Without it a dedicated server calls
+  `WONServerLogin()` against Sierra's long-dead auth service and quits with
+  `ERROR STARTING DEDICATED SERVER`. `TN_LOGIN`/`TN_PASSWORD` select the TribesNEXT
+  account path instead.
+- **`-mod` must be the last switch.** `console_start.cs` does `$i += 2` for it on top of
+  the increment its parse loop already does, so it swallows whatever token follows the
+  mod name. Sierra's own `Classic_dedicated_server.bat` puts it last for the same reason.
+- **`-telnetParams` takes three tokens** — port, password *and* listen password — but
+  only checks that two exist. Given two, it eats the next switch as the listen password.
+- **The server starts its own mission.** In dedicated mode `console_end.cs` sets
+  `$Host::Dedicated`, calls `setNetPort($Host::Port)` and then
+  `CreateServer($Host::Map, $Host::MissionType)`.
+- **Stale `.dso` files shadow edited scripts.** Compiled bytecode wins when it is newer,
+  which is why the entrypoint deletes it under `scripts/` at start — but only there:
+  `base/console_end.cs.dso` has no source in the install and removing it breaks the boot.
+- **No graphics stack is installed.** Wine still initialises a display driver, so the
+  entrypoint starts a private Xvfb; nothing is rendered.
+
+## CI
+
+`.github/workflows/docker-publish.yml` builds on every push to `main`, on `v*` tags and
+on pull requests, runs the smoke test against the built image, and pushes to Docker Hub
+as `henrikhasell/tribes2-dedicated-server` (`latest`, `sha-<short>`, and semver tags for
+releases). Pull requests build and test but do not push.
+
+It needs two repository secrets: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub
+personal access token with write access).
+
+## Licensing
+
+Tribes 2 is proprietary software that Sierra/VU Games released for free download, and
+both installers above are open community downloads. This repository contains only build
+scripts; the resulting image contains the game, which is why the game files are fetched
+at build time rather than vendored here.

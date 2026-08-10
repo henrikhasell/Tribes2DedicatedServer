@@ -1,0 +1,20 @@
+services:
+  tribes2:
+    image: henrikhasell/tribes2-dedicated-server:latest
+    # Or build it yourself:
+    # build: .
+    container_name: tribes2-dedicated-server
+    restart: unless-stopped
+    ports:
+      - "28000:28000/udp"   # game traffic
+      - "127.0.0.1:2323:2323"  # telnet console -- see the warning in the README
+    environment:
+      SERVER_NAME: "My Tribes 2 Server"
+      SERVER_INFO: "Running on Docker with the TribesNEXT 2025 QOL patch."
+      MOD: "Classic"
+      MAP: "Katabatic"
+      MISSION_TYPE: "CTF"
+      MAX_PLAYERS: "32"
+      ADMIN_PASSWORD: "change-me"
+      # Leave TELNET_PASSWORD unset and one is generated per start and logged.
+      TELNET_PASSWORD: "change-me-too"

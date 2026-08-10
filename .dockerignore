@@ -1,0 +1,4 @@
+*
+!docker/install-base-game.sh
+!docker/apply-tribesnext.sh
+!docker/entrypoint.sh
