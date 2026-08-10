@@ -4,8 +4,12 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    # A full build takes ~10 minutes and republishes `latest`; documentation
+    # changes have no effect on the image, so they don't trigger one.
+    paths-ignore: ['**.md', 'compose.yaml', 'LICENSE']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md', 'compose.yaml', 'LICENSE']
   workflow_dispatch:
 
 env:

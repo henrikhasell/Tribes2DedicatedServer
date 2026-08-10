@@ -1,22 +1,98 @@
 # Tribes 2 dedicated server in Docker
 
+[![Build and publish](https://github.com/henrikhasell/Tribes2DedicatedServer/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/henrikhasell/Tribes2DedicatedServer/actions/workflows/docker-publish.yml)
+[![Docker Hub](https://img.shields.io/docker/v/henrikhasell/tribes2-dedicated-server?label=docker%20hub&sort=date)](https://hub.docker.com/r/henrikhasell/tribes2-dedicated-server)
+
 A headless [Tribes 2](https://en.wikipedia.org/wiki/Tribes_2) (2001) dedicated server,
 running the stock Sierra build under Wine with the
 [TribesNEXT](https://www.tribesnext.com/) 2025 QOL preview patch applied, and the
 engine's telnet console exposed for administration.
 
+You do not need to own or install Tribes 2 to run it — the image contains the game.
+
+## Getting it
+
+The image is published on Docker Hub as
+[`henrikhasell/tribes2-dedicated-server`](https://hub.docker.com/r/henrikhasell/tribes2-dedicated-server).
+Nothing else needs installing; Docker is the only requirement.
+
+```sh
+docker pull henrikhasell/tribes2-dedicated-server:latest
+```
+
+| Tag | What it is |
+|---|---|
+| `latest` | Newest build from `main` |
+| `sha-<short>` | The build from one specific commit — pin this if you want reproducibility |
+| `1.2`, `1.2.3` | Published when a `v*` tag is pushed |
+
+It is about 1.7 GB to download and ~4 GB on disk: it carries a full Wine
+installation plus the entire game.
+
+## Running it
+
+The minimum that gets you a playable server:
+
 ```sh
 docker run -d --name tribes2 \
+  -p 28000:28000/udp \
+  henrikhasell/tribes2-dedicated-server:latest
+```
+
+That publishes the game port and nothing else, which is the safe default — the telnet
+console stays inside the container. Players find the server at your machine's address on
+UDP 28000.
+
+A more realistic one, with a name, an admin password and the console reachable from the
+host only:
+
+```sh
+docker run -d --name tribes2 \
+  --restart unless-stopped \
   -p 28000:28000/udp \
   -p 127.0.0.1:2323:2323 \
   -e SERVER_NAME="My Tribes 2 Server" \
   -e MAP=Katabatic -e MISSION_TYPE=CTF \
+  -e MAX_PLAYERS=32 \
+  -e ADMIN_PASSWORD=change-me \
   -e TELNET_PASSWORD=secret \
   henrikhasell/tribes2-dedicated-server:latest
 ```
 
+Or with the included [`compose.yaml`](compose.yaml): `docker compose up -d`.
+
 The server hosts a mission on its own as soon as it boots — there is nothing to type.
-Give it a minute on first start; loading a mission is not fast.
+Give it a minute or two on first start; loading a mission is not fast. Watch it come up
+with `docker logs -f tribes2`, and check it is really serving with:
+
+```sh
+docker exec tribes2 sh -c 'cat /proc/net/udp6' | grep 6D60   # 0x6D60 == 28000
+```
+
+Some things you might want next:
+
+```sh
+# Stock Tribes 2 instead of the Classic mod
+docker run -d -p 28000:28000/udp -e MOD="" henrikhasell/tribes2-dedicated-server:latest
+
+# A different mission, bots on, private server
+docker run -d -p 28000:28000/udp \
+  -e MAP=Damnation -e MISSION_TYPE=CTF \
+  -e BOTS_ENABLED=1 -e BOT_COUNT=8 \
+  -e SERVER_PASSWORD=friends-only \
+  henrikhasell/tribes2-dedicated-server:latest
+
+# Two servers on one host
+docker run -d --name t2-ctf   -p 28000:28000/udp -e MISSION_TYPE=CTF   henrikhasell/tribes2-dedicated-server
+docker run -d --name t2-siege -p 28001:28000/udp -e MISSION_TYPE=Siege -e MAP=Gauntlet henrikhasell/tribes2-dedicated-server
+```
+
+Every setting is an environment variable — see [Configuration](#configuration) below.
+There are no volumes and no config files to edit: restart the container with different
+`-e` flags and that is the new configuration.
+
+To update: `docker pull` the image again, then `docker rm -f tribes2` and re-run it.
+Nothing is stored in the container that you would lose.
 
 Contents of the image:
 
