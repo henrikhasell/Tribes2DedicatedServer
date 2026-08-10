@@ -65,9 +65,11 @@ RUN set -eux; \
     useradd -m -u 1000 -s /bin/bash wineuser; \
     install -d -o wineuser -g wineuser /opt/tribes2
 
-COPY docker/install-base-game.sh docker/apply-tribesnext.sh docker/entrypoint.sh \
+COPY docker/fetch-installer.sh docker/install-base-game.sh \
+     docker/apply-tribesnext.sh docker/entrypoint.sh \
      /usr/local/bin/
-RUN chmod +x /usr/local/bin/install-base-game.sh \
+RUN chmod +x /usr/local/bin/fetch-installer.sh \
+             /usr/local/bin/install-base-game.sh \
              /usr/local/bin/apply-tribesnext.sh \
              /usr/local/bin/entrypoint.sh
 
@@ -81,10 +83,16 @@ RUN xvfb-run -a wineboot --init && wineserver -w
 # The stock game. Neither half of tribes2gsi.exe installs unattended on its own;
 # install-base-game.sh explains why and drives both. It also asserts the result
 # is build 25034, which is what the patch below expects.
+#
+# Two sources for the same 564 MB file: the-construct is the canonical one, but
+# it answers some cloud egress ranges (GitHub Actions runners included) with a
+# 403, so the tribes2.net depot backs it up. Set BASE_INSTALLER_URL to a local
+# copy to iterate without re-downloading.
 ARG BASE_INSTALLER_URL=https://www.the-construct.net/downloads/tribes2/tribes2gsi.exe
+ARG BASE_INSTALLER_MIRROR_URL=https://depot.tribes2.net/legacy/tribes2gsi.exe
 RUN set -eu; \
-    curl -fL --retry 5 --retry-delay 5 \
-         -o /tmp/tribes2gsi.exe "${BASE_INSTALLER_URL}"; \
+    fetch-installer.sh /tmp/tribes2gsi.exe 500000000 \
+        "${BASE_INSTALLER_URL}" ${BASE_INSTALLER_MIRROR_URL:+"${BASE_INSTALLER_MIRROR_URL}"}; \
     xvfb-run -a install-base-game.sh /tmp/tribes2gsi.exe; \
     wineserver -w; \
     rm -f /tmp/tribes2gsi.exe
@@ -93,8 +101,7 @@ RUN set -eu; \
 # patcher ships -- a half-applied patch is its documented failure mode.
 ARG PATCH_URL=https://www.tribesnext.com/files/TribesNEXT_20250922_preview.exe
 RUN set -eu; \
-    curl -fL --retry 5 --retry-delay 5 \
-         -o /tmp/tribesnext.exe "${PATCH_URL}"; \
+    fetch-installer.sh /tmp/tribesnext.exe 5000000 "${PATCH_URL}"; \
     xvfb-run -a apply-tribesnext.sh /tmp/tribesnext.exe; \
     wineserver -w; \
     rm -f /tmp/tribesnext.exe
