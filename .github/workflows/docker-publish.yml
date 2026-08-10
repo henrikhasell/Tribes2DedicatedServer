@@ -75,9 +75,10 @@ jobs:
             -e TELNET_PASSWORD=smoketest \
             -e SERVER_NAME="CI smoke test" \
             -e MAP=Katabatic -e MISSION_TYPE=CTF \
-            -p 2323:2323 "$IMAGE_REF"
+            -p 2323:2323 -p 28000:28000/udp "$IMAGE_REF"
           trap 'docker logs t2-smoke || true; docker rm -f t2-smoke || true' EXIT
-          python3 .github/scripts/t2check.py --port 2323 --password smoketest
+          python3 .github/scripts/t2check.py --port 2323 --password smoketest \
+            --game-port 28000
 
       - name: Push
         if: github.event_name != 'pull_request'

@@ -31,6 +31,11 @@ Everything is set through the environment. On every start the entrypoint writes
 `prefs/serverPrefs.cs` from these variables, so a container is fully described by its
 `docker run` flags and nothing needs to persist between restarts.
 
+(The running game rewrites that file itself — `server.cs` calls
+`export("$Host::*", ...)` — so once it has booted the file contains the full expanded
+set of ~120 settings rather than what the entrypoint wrote. That copy is discarded with
+the container; the environment stays the source of truth.)
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `SERVER_NAME` | `Tribes 2 Dedicated Server` | Name in the server browser (`$Host::GameName`) |
@@ -79,7 +84,13 @@ python3 scripts/t2console.py --port 2323 --password secret \
 ```
 
 `.github/scripts/t2check.py` in this repo is a self-contained version of the same
-protocol handling, used as the CI smoke test.
+protocol handling, used as the CI smoke test. It also queries the UDP game port with a
+Torque `GameInfoRequest` the way a server browser does, which is the one check that
+exercises the whole path a player takes:
+
+```sh
+python3 .github/scripts/t2check.py --port 2323 --password secret --game-port 28000
+```
 
 ## Building it yourself
 

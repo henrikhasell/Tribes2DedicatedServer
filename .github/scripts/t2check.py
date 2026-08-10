@@ -6,6 +6,10 @@ the console, waits for $missionRunning, then asserts the launch mode, the mod
 path and the configured server name -- which together show the argument order
 survived console_start.cs's parser and that prefs/serverPrefs.cs was read.
 
+With --game-port it also queries the UDP game port the way a server browser
+does, which is the only check that exercises the whole path a player takes:
+published port, Wine, engine, and back.
+
 The console greets with "Enter Password:" and then evaluates TorqueScript at a
 "% " prompt. Output is asynchronous and sprinkled with NUL bytes, so every read
 runs until the stream goes idle. A successful TCP connect proves nothing while
@@ -90,6 +94,29 @@ def wait_for_mission(args, sock):
     return None
 
 
+def query_game_port(host, port, timeout=5.0):
+    """Ask the game port for its server info, the way the browser does.
+
+    Torque's info packets are type-tagged: GameInfoRequest is 0x12 and the
+    reply is GameInfoResponse (0x14), echoing the four-byte request key and
+    then packing the mod, mission type and map as length-prefixed strings.
+    Returned raw -- the caller only needs to find substrings in it.
+    """
+    pkt = b"\x12\x02" + b"\x01\x02\x03\x04"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, (host, port))
+        data, _ = sock.recvfrom(4096)
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    if not data.startswith(b"\x14\x02\x01\x02\x03\x04"):
+        return None
+    return data
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", default="localhost")
@@ -102,6 +129,8 @@ def main():
                     help="substring required in getModPaths() ('' to skip)")
     ap.add_argument("--expect-name", default="CI smoke test",
                     help="required value of $Host::GameName ('' to skip)")
+    ap.add_argument("--game-port", type=int, default=0,
+                    help="also query this UDP port for server info (0 to skip)")
     args = ap.parse_args()
 
     sock = connect(args, 120.0)
@@ -132,6 +161,19 @@ def main():
             print(f"  {expr} = {got!r} "
                   f"({'ok' if ok else 'EXPECTED ' + repr(want)})")
             failed |= not ok
+
+    if args.game_port:
+        info = query_game_port(args.host, args.game_port)
+        if info is None:
+            print(f"  game port {args.game_port}/udp did not answer a "
+                  "GameInfoRequest (EXPECTED a response)")
+            failed = True
+        else:
+            for want in filter(None, [args.expect_mod, "Katabatic"]):
+                ok = want.encode("latin-1") in info
+                print(f"  game port info contains {want!r} "
+                      f"({'ok' if ok else 'EXPECTED it'})")
+                failed |= not ok
 
     return 4 if failed else 0
 
