@@ -131,6 +131,8 @@ def main():
                     help="required value of $Host::GameName ('' to skip)")
     ap.add_argument("--game-port", type=int, default=0,
                     help="also query this UDP port for server info (0 to skip)")
+    ap.add_argument("--expect-map", default="Katabatic",
+                    help="map name the game port should report ('' to skip)")
     args = ap.parse_args()
 
     sock = connect(args, 120.0)
@@ -169,7 +171,7 @@ def main():
                   "GameInfoRequest (EXPECTED a response)")
             failed = True
         else:
-            for want in filter(None, [args.expect_mod, "Katabatic"]):
+            for want in filter(None, [args.expect_mod, args.expect_map]):
                 ok = want.encode("latin-1") in info
                 print(f"  game port info contains {want!r} "
                       f"({'ok' if ok else 'EXPECTED it'})")
