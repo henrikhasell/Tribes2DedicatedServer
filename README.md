@@ -133,8 +133,7 @@ the container; the environment stays the source of truth.)
 | `TELNET_PORT` | `2323` | Console port |
 | `TELNET_PASSWORD` | *(generated)* | Full console access; generated and logged if unset |
 | `TELNET_LISTEN_PASSWORD` | `listen` | Read-only console access |
-| `TN_LOGIN` / `TN_PASSWORD` | *(empty)* | Boot via a TribesNEXT account instead of `-nologin` |
-| `ONLINE` | `1` | Pass `-online`, as the shipped client shortcuts do. Not the switch that makes a server public — [see below](#notes-on-how-the-engine-behaves). Set to `0` to drop it |
+| `TN_LOGIN` / `TN_PASSWORD` | *(empty)* | Boot under a TribesNEXT account (`-login`) instead of anonymously |
 | `EXTRA_ARGS` | *(empty)* | Extra `Tribes2.exe` switches |
 | `CLEAN_DSO` | `1` | Delete stale compiled scripts at start |
 
@@ -215,7 +214,8 @@ Dockerfile removes it. Build with `--build-arg SLIM_ASSETS=0` to keep the full g
 Two things that look removable and are not, both established by watching them fail:
 
 - **Xvfb.** Wine initialises a display driver even with nothing to draw, and the game
-  exits immediately with no X server, `XDG_RUNTIME_DIR` set or not. Xvfb stays.
+  exits immediately with no X server, `XDG_RUNTIME_DIR` set or not — which is the whole
+  content of Wine's complaint when the display is missing. Xvfb stays.
 - **`TR2final105-client.vl2`.** Named like a client asset, but it carries scripts the
   server loads; without it `Tribes2.exe` does not start at all.
 
@@ -242,38 +242,32 @@ files only the patcher ships and unpacks the payload with `7z` if anything is mi
 Details worth knowing before changing the launch code — all of them verified against
 this build, most of them non-obvious:
 
-- **`-nologin` skips the login path, it is no longer what makes it boot.** It sets
-  `$SkipLogin`, and the dedicated branch of `console_start.cs` (1134-1156) then goes
+- **The launch line is `-dedicated -telnetParams … -mod …` and nothing else.** Neither
+  `-online` nor `-nologin` is passed, and hosting online does not need either — tested by
+  booting this image with and without each of them, comparing the globals over the console
+  and querying the game port the way a browser does. The two bullets below are why.
+- **`-online` only sets `$fromLauncher`** (`console_start.cs:393`), and that flag is read in
+  exactly one place: the 2001 anti-piracy nag on the *client* path,
+  `if ($LaunchMode $= "Normal" && !$fromLauncher)` then "you must launch the game using the
+  supplied shortcuts" (`console_start.cs:1096`). What decides LAN versus online is
+  `$HostGameType`, which `console_end.cs:102` hardcodes to `"Online"` for `-dedicated`; the
+  master-list heartbeat keys off that plus `$pref::Net::DisplayOnMaster`
+  (`Classic/scripts/server.cs:204`). The LAN/online pair of shipped shortcuts is the
+  **listen-server** case: `Base_LAN.bat` passes `-nologin`, which sets `$SkipLogin` and so
+  `$PlayingOnline = false`, and `GameGui.cs:735` then picks `"LAN"`; `Base_online.bat`
+  passes `-online` so the login path is not stopped by the nag. Sierra's own
+  `Classic_dedicated_server.bat` passes `-online` nowhere either.
+- **`-nologin` is not what makes it boot, and skipping the login costs you something.** It
+  sets `$SkipLogin`, and the dedicated branch of `console_start.cs` (1134-1156) then goes
   straight to `console_end.cs` with `$PlayingOnline = false`. On a stock install the other
   path is `WONServerLogin()` against Sierra's long-dead auth service, which ends in
-  `ERROR STARTING DEDICATED SERVER` (`console_start.cs:517-534`) — but with the
-  TribesNEXT patch in this image, a server launched with plain `-dedicated` and no
-  `-nologin` boots and hosts normally, with no outbound traffic. What changes is
-  `$PlayingOnline`, which is then true and switches on the online-account server bits
+  `ERROR STARTING DEDICATED SERVER` (`console_start.cs:517-534`) — but under the TribesNEXT
+  patch that path succeeds, so a plain `-dedicated` server boots and hosts with
+  `$PlayingOnline` true, which is what the online-account server bits want
   (`$PlayingOnline && $Host::NoSmurfs` in `Classic/scripts/server.cs:657`,
-  `savePlayerDatabase()` on exit). The image passes `-nologin` so the boot never depends
-  on a login service; `TN_LOGIN`/`TN_PASSWORD` swaps it for `-login` and a real account.
-- **`-online` is not the switch that makes a dedicated server online**, and dropping it
-  (`ONLINE=0`) does not make one LAN-only. Its whole implementation is
-  `$fromLauncher = true` (`console_start.cs:393`), and that flag is read in exactly one
-  place — the 2001 anti-piracy nag on the *client* path,
-  `if ($LaunchMode $= "Normal" && !$fromLauncher)` then "you must launch the game using
-  the supplied shortcuts" (`console_start.cs:1096`). What decides LAN versus online is
-  `$HostGameType`, and `console_end.cs:98-105` hardcodes it to `"Online"` for
-  `-dedicated`; the master-list heartbeat keys off that plus
-  `$pref::Net::DisplayOnMaster` (`Classic/scripts/server.cs:204`). The LAN/online split
-  the shipped shortcuts show is the **listen-server** case: `Base_LAN.bat` passes
-  `-nologin`, which sets `$SkipLogin` and so `$PlayingOnline = false`, and
-  `GameGui.cs:735` then picks `"LAN"`; `Base_online.bat` passes `-online` so the login
-  path is not stopped by the nag. Booting this image both ways differs in `$fromLauncher`
-  alone (`1` vs `0`) — tested twice over, once as the image ships with `-nologin`
-  (`$PlayingOnline` false either way) and once *without* `-nologin`, which is the pair
-  that actually reaches the login branch: `-online -dedicated` against plain `-dedicated`,
-  `$PlayingOnline` true either way. In all four runs `$HostGameType` is `Online`, the
-  mission hosts, the game port answers a browser query, and no run sends traffic another
-  does not. The flag is passed by default because the shortcuts do; Sierra's own
-  `Classic_dedicated_server.bat` does not pass it. To be listed on TribesNEXT under an
-  account, use `TN_LOGIN`/`TN_PASSWORD`.
+  `savePlayerDatabase()` on exit). Set `EXTRA_ARGS="-nologin"` to go back to
+  `$PlayingOnline` false; `TN_LOGIN`/`TN_PASSWORD` goes the other way, `-login` with a real
+  account.
 - **`-mod` must be the last switch.** `console_start.cs` does `$i += 2` for it on top of
   the increment its parse loop already does, so it swallows whatever token follows the
   mod name. Sierra's own `Classic_dedicated_server.bat` puts it last for the same reason.
@@ -287,6 +281,13 @@ this build, most of them non-obvious:
   `base/console_end.cs.dso` has no source in the install and removing it breaks the boot.
 - **No graphics stack is installed.** Wine still initialises a display driver, so the
   entrypoint starts a private Xvfb; nothing is rendered.
+- **An X socket outlives the process that made it**, and so does `/tmp/.X99-lock`. Both are
+  still there on the second start of a container: the socket is indistinguishable from a
+  live display by name alone, so Xvfb got skipped and Wine had nothing to talk to, and the
+  lock makes Xvfb refuse to start at all (`Server is already active for display 99`).
+  Together they are why `docker restart` used to leave a container dead. The entrypoint now
+  clears both instead of trusting them, which cannot touch a display bind-mounted in from
+  the host — `rm` is refused there, so mounting in a real display still works.
 
 ## CI
 

@@ -39,10 +39,6 @@ TOURNAMENT_MODE="${TOURNAMENT_MODE:-0}"
 # don't match Sierra's), and -mod sets $PureServer = false for you anyway.
 PURE_SERVER="${PURE_SERVER:-0}"
 
-# Passes -online, the way the shipped client shortcuts do. It is not the switch
-# that makes a dedicated server public -- see the launch section. ONLINE=0 drops it.
-ONLINE="${ONLINE:-1}"
-
 TELNET_PORT="${TELNET_PORT:-2323}"
 TELNET_LISTEN_PASSWORD="${TELNET_LISTEN_PASSWORD:-listen}"
 CLEAN_DSO="${CLEAN_DSO:-1}"
@@ -60,12 +56,32 @@ fi
 # Nothing is rendered, but Wine still initialises a display driver, so give it a
 # framebuffer to talk to unless one was bind-mounted in.
 d="${DISPLAY#:}"; d="${d%%.*}"
-if [ ! -S "/tmp/.X11-unix/X${d}" ]; then
+XSOCK="/tmp/.X11-unix/X${d}"
+
+# Xvfb leaves two files behind that outlive it, and both are stale on the second
+# start of a container -- the reason `docker restart` used to fail:
+#
+#   the socket, /tmp/.X11-unix/X99, is indistinguishable from a live display by name
+#   alone, so the test below skipped Xvfb and Wine quit with the unhelpful
+#   "XDG_RUNTIME_DIR is invalid or not set in the environment";
+#   the lock, /tmp/.X99-lock, holds the pid of the server that made it, and Xvfb
+#   refuses to start over it with "Server is already active for display 99".
+#
+# Clearing both is safe for the bind-mounted case this section is written around: a
+# mounted socket cannot be unlinked from in here (docker makes /tmp/.X11-unix root's
+# for the mount, so rm gets EPERM, and a mountpoint itself gives EBUSY), and that
+# refusal is exactly what keeps a mounted display alive. Verified both ways.
+rm -f "$XSOCK" "/tmp/.X${d}-lock" 2>/dev/null || true
+
+if [ ! -S "$XSOCK" ]; then
     Xvfb "${DISPLAY}" -screen 0 640x480x16 &
     for _ in $(seq 1 50); do
-        [ -S "/tmp/.X11-unix/X${d}" ] && break
+        [ -S "$XSOCK" ] && break
         sleep 0.1
     done
+    # Wine's failure here is a one-line complaint about XDG_RUNTIME_DIR that says
+    # nothing about X, so say what actually went wrong.
+    [ -S "$XSOCK" ] || { echo ">> Xvfb never came up on ${DISPLAY}"; exit 1; }
 fi
 
 # --- stale bytecode -----------------------------------------------------------
@@ -128,56 +144,27 @@ echo ">> telnet console on TCP ${TELNET_PORT}"
 #                 so it swallows whatever follows the mod name. It goes LAST,
 #                 the way Sierra's own Classic_dedicated_server.bat writes it.
 #
-# -nologin sets $SkipLogin, which takes the dedicated branch of console_start.cs
-# (1134-1156) straight to console_end.cs with $PlayingOnline = false, skipping the
-# login path. On a stock install that path is WONServerLogin() against Sierra's
-# long-dead auth service, ending in "ERROR STARTING DEDICATED SERVER"
-# (console_start.cs:517-534). With the TribesNEXT patch in this image a server does
-# boot without -nologin -- tested, and it hosts normally with no outbound traffic --
-# but then $PlayingOnline is true, which turns on the online-account server bits
-# ($PlayingOnline && $Host::NoSmurfs in Classic/scripts/server.cs:657,
-# savePlayerDatabase() on exit). It is passed so the boot never depends on a login
-# service at all. TN_LOGIN/TN_PASSWORD swaps it for -login and a real account.
+# Two switches this deliberately does NOT pass, both of them boot-time habits from
+# 2001 that a dedicated server on the TribesNEXT patch does not need:
 #
-# -online is passed because the shipped client shortcuts pass it. It is not what
-# puts a dedicated server online, and dropping it does not make one LAN-only.
-# console_start.cs:393 does one thing with the switch -- `$fromLauncher = true` --
-# and the only reader of that flag is the 2001 anti-piracy nag on the *client*
-# path, console_start.cs:1096:
+#   -online    sets $fromLauncher (console_start.cs:393) and nothing else. Its one
+#              reader is the anti-piracy nag on the client path
+#              (console_start.cs:1096); LAN versus online is $HostGameType, which
+#              console_end.cs:102 hardcodes to "Online" for -dedicated.
+#   -nologin   sets $SkipLogin, which takes the dedicated branch
+#              (console_start.cs:1134-1156) past the login path with
+#              $PlayingOnline = false. Stock, that path ran WONServerLogin() against
+#              Sierra's dead auth service and quit with "ERROR STARTING DEDICATED
+#              SERVER"; here it succeeds, so skipping it only costs the
+#              $PlayingOnline features -- $Host::NoSmurfs
+#              (Classic/scripts/server.cs:657) and savePlayerDatabase() on exit.
 #
-#   if ( $LaunchMode $= "Normal" && !$fromLauncher )
-#      LoginMessageBox( "ERROR", "In order to play Tribes 2 online, you must
-#                                 launch the game using the supplied shortcuts." ...
-#
-# LAN versus online is $HostGameType, which console_end.cs:98-105 hardcodes for
-# this launch mode:
-#
-#   if($LaunchMode $= "DedicatedServer") { ... $HostGameType = "Online"; ... }
-#
-# and that is what the master-list heartbeat keys off, together with
-# $pref::Net::DisplayOnMaster (Classic/scripts/server.cs:204, base
-# scripts/server.cs:123). The LAN/online split the shipped shortcuts show is the
-# listen-server case: Base_LAN.bat passes -nologin, which sets $SkipLogin and so
-# $PlayingOnline = false, and GameGui.cs:735 then picks "LAN"; Base_online.bat
-# passes -online so the login path is not stopped by the nag above.
-#
-# Verified by booting this image both ways, twice over: once as it ships, with
-# -nologin ($PlayingOnline false either way), and once without -nologin, which is
-# the pair that actually reaches the login branch -- `-online -dedicated` against
-# plain `-dedicated`, $PlayingOnline true either way. $fromLauncher is the only
-# global that moves, 1 against 0. In all four runs $HostGameType is "Online", the
-# mission hosts, the game port answers a browser query, and no container sends
-# traffic another does not. Sierra's own Classic_dedicated_server.bat does not pass
-# -online. ONLINE=0 drops it. TN_LOGIN/TN_PASSWORD is what gets the server onto
-# TribesNEXT under an account.
-ARGS=()
-[ "$ONLINE" != "0" ] && ARGS+=(-online)
-ARGS+=(-dedicated)
-if [ -n "${TN_LOGIN:-}" ]; then
-    ARGS+=(-login "$TN_LOGIN" "${TN_PASSWORD:-}")
-else
-    ARGS+=(-nologin)
-fi
+# Both were verified by booting this image with and without each of them: the server
+# hosts and answers a browser query on the game port either way. EXTRA_ARGS="-nologin"
+# puts that one back for anyone who wants $PlayingOnline false; TN_LOGIN/TN_PASSWORD
+# is the other direction, -login with a real TribesNEXT account.
+ARGS=(-dedicated)
+[ -n "${TN_LOGIN:-}" ] && ARGS+=(-login "$TN_LOGIN" "${TN_PASSWORD:-}")
 ARGS+=(-telnetParams "$TELNET_PORT" "$TELNET_PASSWORD" "$TELNET_LISTEN_PASSWORD")
 
 # Word-split on purpose: EXTRA_ARGS is a command-line fragment, not one token.
