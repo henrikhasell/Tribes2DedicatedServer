@@ -39,8 +39,8 @@ TOURNAMENT_MODE="${TOURNAMENT_MODE:-0}"
 # don't match Sierra's), and -mod sets $PureServer = false for you anyway.
 PURE_SERVER="${PURE_SERVER:-0}"
 
-# Passes -online, the way the shipped shortcuts do. See the launch section for
-# what it does on a dedicated server, which is nothing; set ONLINE=0 to drop it.
+# Passes -online, the way the shipped client shortcuts do. It is not the switch
+# that makes a dedicated server public -- see the launch section. ONLINE=0 drops it.
 ONLINE="${ONLINE:-1}"
 
 TELNET_PORT="${TELNET_PORT:-2323}"
@@ -133,19 +133,33 @@ echo ">> telnet console on TCP ${TELNET_PORT}"
 # "ERROR STARTING DEDICATED SERVER". Set TN_LOGIN/TN_PASSWORD to use the
 # TribesNEXT account path instead.
 #
-# -online is inert here, and is passed because the shipped shortcuts pass it,
-# not because the server needs it. console_start.cs does one thing with it --
-# `$fromLauncher = true` -- and the only reader of that flag is the 2001
-# anti-piracy nag on the *client* path:
+# -online is passed because the shipped client shortcuts pass it. It is not what
+# puts a dedicated server online, and dropping it does not make one LAN-only.
+# console_start.cs:393 does one thing with the switch -- `$fromLauncher = true` --
+# and the only reader of that flag is the 2001 anti-piracy nag on the *client*
+# path, console_start.cs:1096:
 #
 #   if ( $LaunchMode $= "Normal" && !$fromLauncher )
 #      LoginMessageBox( "ERROR", "In order to play Tribes 2 online, you must
 #                                 launch the game using the supplied shortcuts." ...
 #
-# A dedicated server misses that twice: -dedicated makes $LaunchMode
-# "DedicatedServer" rather than "Normal", and -nologin sets $SkipLogin, which
-# skips the enclosing block entirely. Sierra's own Classic_dedicated_server.bat
-# does not pass it. ONLINE=0 drops it.
+# LAN versus online is $HostGameType, which console_end.cs:98-105 hardcodes for
+# this launch mode:
+#
+#   if($LaunchMode $= "DedicatedServer") { ... $HostGameType = "Online"; ... }
+#
+# and that is what the master-list heartbeat keys off, together with
+# $pref::Net::DisplayOnMaster (Classic/scripts/server.cs:204, base
+# scripts/server.cs:123). The LAN/online split the shipped shortcuts show is the
+# listen-server case: Base_LAN.bat passes -nologin, which sets $SkipLogin and so
+# $PlayingOnline = false, and GameGui.cs:735 then picks "LAN"; Base_online.bat
+# passes -online so the login path is not stopped by the nag above.
+#
+# Verified by booting this image both ways: $fromLauncher is the only global that
+# differs (1 vs 0), $HostGameType is "Online" and $PlayingOnline 0 either way, and
+# neither container sends traffic the other does not. Sierra's own
+# Classic_dedicated_server.bat does not pass -online. ONLINE=0 drops it.
+# TN_LOGIN/TN_PASSWORD is what gets the server onto TribesNEXT.
 ARGS=()
 [ "$ONLINE" != "0" ] && ARGS+=(-online)
 ARGS+=(-dedicated)
