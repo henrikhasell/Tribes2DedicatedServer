@@ -128,10 +128,16 @@ echo ">> telnet console on TCP ${TELNET_PORT}"
 #                 so it swallows whatever follows the mod name. It goes LAST,
 #                 the way Sierra's own Classic_dedicated_server.bat writes it.
 #
-# -nologin is what makes a dedicated server boot at all: without it the engine
-# runs WONServerLogin() against Sierra's long-dead auth service and quits with
-# "ERROR STARTING DEDICATED SERVER". Set TN_LOGIN/TN_PASSWORD to use the
-# TribesNEXT account path instead.
+# -nologin sets $SkipLogin, which takes the dedicated branch of console_start.cs
+# (1134-1156) straight to console_end.cs with $PlayingOnline = false, skipping the
+# login path. On a stock install that path is WONServerLogin() against Sierra's
+# long-dead auth service, ending in "ERROR STARTING DEDICATED SERVER"
+# (console_start.cs:517-534). With the TribesNEXT patch in this image a server does
+# boot without -nologin -- tested, and it hosts normally with no outbound traffic --
+# but then $PlayingOnline is true, which turns on the online-account server bits
+# ($PlayingOnline && $Host::NoSmurfs in Classic/scripts/server.cs:657,
+# savePlayerDatabase() on exit). It is passed so the boot never depends on a login
+# service at all. TN_LOGIN/TN_PASSWORD swaps it for -login and a real account.
 #
 # -online is passed because the shipped client shortcuts pass it. It is not what
 # puts a dedicated server online, and dropping it does not make one LAN-only.
@@ -155,11 +161,15 @@ echo ">> telnet console on TCP ${TELNET_PORT}"
 # $PlayingOnline = false, and GameGui.cs:735 then picks "LAN"; Base_online.bat
 # passes -online so the login path is not stopped by the nag above.
 #
-# Verified by booting this image both ways: $fromLauncher is the only global that
-# differs (1 vs 0), $HostGameType is "Online" and $PlayingOnline 0 either way, and
-# neither container sends traffic the other does not. Sierra's own
-# Classic_dedicated_server.bat does not pass -online. ONLINE=0 drops it.
-# TN_LOGIN/TN_PASSWORD is what gets the server onto TribesNEXT.
+# Verified by booting this image both ways, twice over: once as it ships, with
+# -nologin ($PlayingOnline false either way), and once without -nologin, which is
+# the pair that actually reaches the login branch -- `-online -dedicated` against
+# plain `-dedicated`, $PlayingOnline true either way. $fromLauncher is the only
+# global that moves, 1 against 0. In all four runs $HostGameType is "Online", the
+# mission hosts, the game port answers a browser query, and no container sends
+# traffic another does not. Sierra's own Classic_dedicated_server.bat does not pass
+# -online. ONLINE=0 drops it. TN_LOGIN/TN_PASSWORD is what gets the server onto
+# TribesNEXT under an account.
 ARGS=()
 [ "$ONLINE" != "0" ] && ARGS+=(-online)
 ARGS+=(-dedicated)

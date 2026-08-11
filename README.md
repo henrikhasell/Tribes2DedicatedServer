@@ -242,10 +242,17 @@ files only the patcher ships and unpacks the payload with `7z` if anything is mi
 Details worth knowing before changing the launch code — all of them verified against
 this build, most of them non-obvious:
 
-- **`-nologin` is what makes it boot.** Without it a dedicated server calls
-  `WONServerLogin()` against Sierra's long-dead auth service and quits with
-  `ERROR STARTING DEDICATED SERVER`. `TN_LOGIN`/`TN_PASSWORD` select the TribesNEXT
-  account path instead.
+- **`-nologin` skips the login path, it is no longer what makes it boot.** It sets
+  `$SkipLogin`, and the dedicated branch of `console_start.cs` (1134-1156) then goes
+  straight to `console_end.cs` with `$PlayingOnline = false`. On a stock install the other
+  path is `WONServerLogin()` against Sierra's long-dead auth service, which ends in
+  `ERROR STARTING DEDICATED SERVER` (`console_start.cs:517-534`) — but with the
+  TribesNEXT patch in this image, a server launched with plain `-dedicated` and no
+  `-nologin` boots and hosts normally, with no outbound traffic. What changes is
+  `$PlayingOnline`, which is then true and switches on the online-account server bits
+  (`$PlayingOnline && $Host::NoSmurfs` in `Classic/scripts/server.cs:657`,
+  `savePlayerDatabase()` on exit). The image passes `-nologin` so the boot never depends
+  on a login service; `TN_LOGIN`/`TN_PASSWORD` swaps it for `-login` and a real account.
 - **`-online` is not the switch that makes a dedicated server online**, and dropping it
   (`ONLINE=0`) does not make one LAN-only. Its whole implementation is
   `$fromLauncher = true` (`console_start.cs:393`), and that flag is read in exactly one
@@ -258,11 +265,15 @@ this build, most of them non-obvious:
   the shipped shortcuts show is the **listen-server** case: `Base_LAN.bat` passes
   `-nologin`, which sets `$SkipLogin` and so `$PlayingOnline = false`, and
   `GameGui.cs:735` then picks `"LAN"`; `Base_online.bat` passes `-online` so the login
-  path is not stopped by the nag. Booting this image with `ONLINE=1` and `ONLINE=0`
-  differs in `$fromLauncher` alone — `$HostGameType` is `Online` and `$PlayingOnline` `0`
-  both ways, and neither sends traffic the other does not. The flag is passed by default
-  because the shortcuts do; Sierra's own `Classic_dedicated_server.bat` does not pass it.
-  To be reachable through TribesNEXT, use `TN_LOGIN`/`TN_PASSWORD`.
+  path is not stopped by the nag. Booting this image both ways differs in `$fromLauncher`
+  alone (`1` vs `0`) — tested twice over, once as the image ships with `-nologin`
+  (`$PlayingOnline` false either way) and once *without* `-nologin`, which is the pair
+  that actually reaches the login branch: `-online -dedicated` against plain `-dedicated`,
+  `$PlayingOnline` true either way. In all four runs `$HostGameType` is `Online`, the
+  mission hosts, the game port answers a browser query, and no run sends traffic another
+  does not. The flag is passed by default because the shortcuts do; Sierra's own
+  `Classic_dedicated_server.bat` does not pass it. To be listed on TribesNEXT under an
+  account, use `TN_LOGIN`/`TN_PASSWORD`.
 - **`-mod` must be the last switch.** `console_start.cs` does `$i += 2` for it on top of
   the increment its parse loop already does, so it swallows whatever token follows the
   mod name. Sierra's own `Classic_dedicated_server.bat` puts it last for the same reason.
