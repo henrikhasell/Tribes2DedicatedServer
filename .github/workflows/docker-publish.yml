@@ -25,9 +25,10 @@ jobs:
 
     steps:
       - name: Free up disk space
-        # The finished image is ~3.5 GB and the build needs room for the
-        # unpacked CD image on top of that. These preinstalled toolchains are
-        # worth ~20 GB and nothing here uses them.
+        # The finished image is ~1.68 GB, but the build needs far more room
+        # transiently: the 564 MB installer, the CD image it unpacks, and the
+        # full game tree before the client-only assets are dropped. These
+        # preinstalled toolchains are worth ~20 GB and nothing here uses them.
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
                       /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"

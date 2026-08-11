@@ -1,4 +1,5 @@
 *
+!docker/install-wine.sh
 !docker/fetch-installer.sh
 !docker/install-base-game.sh
 !docker/apply-tribesnext.sh

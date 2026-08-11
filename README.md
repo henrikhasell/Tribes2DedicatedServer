@@ -26,8 +26,8 @@ docker pull henrikhasell/tribes2-dedicated-server:latest
 | `sha-<short>` | The build from one specific commit — pin this if you want reproducibility |
 | `1.2`, `1.2.3` | Published when a `v*` tag is pushed |
 
-It is about 1.7 GB to download and ~4 GB on disk: it carries a full Wine
-installation plus the entire game.
+It is about 675 MB to download and ~1.7 GB on disk: it carries a 32-bit Wine
+installation plus the game.
 
 ## Running it
 
@@ -175,14 +175,52 @@ docker build -t tribes2-dedicated-server .
 ```
 
 Expect this to take a while: it downloads a 564 MB installer and drives two Windows
-installers under Wine. The finished image is around 3.5 GB. To iterate without
+installers under Wine. The finished image is around 1.68 GB. To iterate without
 re-downloading, serve a local copy of the installer and point the build at it:
 
 ```sh
 docker build --build-arg BASE_INSTALLER_URL=http://192.168.1.10:8000/tribes2gsi.exe .
 ```
 
-Other build args: `PATCH_URL`, `WINE_VERSION`, `WINEARCH`, `DEBIAN_TAG`.
+Other build args: `PATCH_URL`, `WINE_VERSION`, `WINEARCH`, `DEBIAN_TAG`, `SLIM_ASSETS`.
+
+### Why the image is not bigger
+
+Most of what a naive build installs is unreachable for a headless server, so the
+Dockerfile removes it. Build with `--build-arg SLIM_ASSETS=0` to keep the full game tree.
+
+- **Wine's PE builtins are shipped with DWARF debug sections.** Stripping them, together
+  with dropping the 64-bit half below, takes `/opt/wine-stable` from 1.5 GB to 250 MB.
+  The strip happens *before* `wineboot`, because the prefix gets its own copy of those
+  DLLs — stripping afterwards would pay for them twice.
+- **The client-side dependency world is skipped.** `--no-install-recommends` on
+  `winehq-stable` drops Mesa (and LLVM behind it), the ffmpeg codecs, SDL2, CUPS and
+  TIFF. Freetype, fontconfig and GnuTLS are named explicitly because they do get used.
+- **Pure render assets are deleted.** `skins.vl2` and `textures.vl2` contain nothing but
+  `.png`/`.bm8`/`.ifl`/`.dml` image data, and `voice.vl2`/`audio.vl2` nothing a server
+  plays. The consequence: the game tree in this image is **not** a usable client install.
+- **Wine is 32-bit only.** Tribes 2 is a 32-bit game, and `wine-stable-i386` ships a real
+  32-bit loader at `lib/wine/i386-unix/wine`. Pointing a `/usr/local/bin/wine` shim at it
+  lets both `x86_64-windows` and `x86_64-unix` go, another 245 MB. The packaged
+  `/opt/wine-stable/bin/wine` is 64-bit and drives even a `win32` prefix through
+  new-WoW64, which is the only reason those trees were needed. The shim must `exec` the
+  loader in place — a copy in `bin/` cannot find `ntdll.so`, which it resolves relative
+  to itself. `wineserver` stays the packaged 64-bit binary; a 32-bit one is not shipped
+  and is not needed.
+- **Build tooling never reaches the runtime image.** `curl`, `gpg`, `p7zip-full` and
+  `binutils` live in the builder stage only; the runtime stage copies the finished prefix
+  across. Purging them in a later layer would only write whiteouts.
+
+Two things that look removable and are not, both established by watching them fail:
+
+- **Xvfb.** Wine initialises a display driver even with nothing to draw, and the game
+  exits immediately with no X server, `XDG_RUNTIME_DIR` set or not. Xvfb stays.
+- **`TR2final105-client.vl2`.** Named like a client asset, but it carries scripts the
+  server loads; without it `Tribes2.exe` does not start at all.
+
+Because Wine's SDK binaries and `winedbg`'s symbols are stripped out, Wine itself cannot
+be debugged inside the container. Build with `--build-arg SLIM_ASSETS=0` if you want the
+full game tree back; the Wine reductions are unconditional.
 
 ### Why the install is not just `setup.exe /S`
 
