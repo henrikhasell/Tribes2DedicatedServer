@@ -134,6 +134,7 @@ the container; the environment stays the source of truth.)
 | `TELNET_PASSWORD` | *(generated)* | Full console access; generated and logged if unset |
 | `TELNET_LISTEN_PASSWORD` | `listen` | Read-only console access |
 | `TN_LOGIN` / `TN_PASSWORD` | *(empty)* | Boot via a TribesNEXT account instead of `-nologin` |
+| `ONLINE` | `1` | Pass `-online`, as the shipped shortcuts do. Inert on a dedicated server — see below. Set to `0` to drop it |
 | `EXTRA_ARGS` | *(empty)* | Extra `Tribes2.exe` switches |
 | `CLEAN_DSO` | `1` | Delete stale compiled scripts at start |
 
@@ -245,6 +246,15 @@ this build, most of them non-obvious:
   `WONServerLogin()` against Sierra's long-dead auth service and quits with
   `ERROR STARTING DEDICATED SERVER`. `TN_LOGIN`/`TN_PASSWORD` select the TribesNEXT
   account path instead.
+- **`-online` does nothing here**, and is passed anyway (`ONLINE=0` drops it) because the
+  shipped shortcuts pass it. Its whole implementation in `console_start.cs` is
+  `$fromLauncher = true`, and the only reader of that flag is the 2001 anti-piracy nag on
+  the *client* path — `if ($LaunchMode $= "Normal" && !$fromLauncher)` then "you must
+  launch the game using the supplied shortcuts". A dedicated server misses it twice:
+  `-dedicated` makes `$LaunchMode` `DedicatedServer` rather than `Normal`, and `-nologin`
+  sets `$SkipLogin`, which skips the enclosing block outright. Sierra's own
+  `Classic_dedicated_server.bat` does not pass it. To actually be reachable through
+  TribesNEXT, use `TN_LOGIN`/`TN_PASSWORD`.
 - **`-mod` must be the last switch.** `console_start.cs` does `$i += 2` for it on top of
   the increment its parse loop already does, so it swallows whatever token follows the
   mod name. Sierra's own `Classic_dedicated_server.bat` puts it last for the same reason.

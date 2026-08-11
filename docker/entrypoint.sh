@@ -39,6 +39,10 @@ TOURNAMENT_MODE="${TOURNAMENT_MODE:-0}"
 # don't match Sierra's), and -mod sets $PureServer = false for you anyway.
 PURE_SERVER="${PURE_SERVER:-0}"
 
+# Passes -online, the way the shipped shortcuts do. See the launch section for
+# what it does on a dedicated server, which is nothing; set ONLINE=0 to drop it.
+ONLINE="${ONLINE:-1}"
+
 TELNET_PORT="${TELNET_PORT:-2323}"
 TELNET_LISTEN_PASSWORD="${TELNET_LISTEN_PASSWORD:-listen}"
 CLEAN_DSO="${CLEAN_DSO:-1}"
@@ -128,7 +132,23 @@ echo ">> telnet console on TCP ${TELNET_PORT}"
 # runs WONServerLogin() against Sierra's long-dead auth service and quits with
 # "ERROR STARTING DEDICATED SERVER". Set TN_LOGIN/TN_PASSWORD to use the
 # TribesNEXT account path instead.
-ARGS=(-dedicated)
+#
+# -online is inert here, and is passed because the shipped shortcuts pass it,
+# not because the server needs it. console_start.cs does one thing with it --
+# `$fromLauncher = true` -- and the only reader of that flag is the 2001
+# anti-piracy nag on the *client* path:
+#
+#   if ( $LaunchMode $= "Normal" && !$fromLauncher )
+#      LoginMessageBox( "ERROR", "In order to play Tribes 2 online, you must
+#                                 launch the game using the supplied shortcuts." ...
+#
+# A dedicated server misses that twice: -dedicated makes $LaunchMode
+# "DedicatedServer" rather than "Normal", and -nologin sets $SkipLogin, which
+# skips the enclosing block entirely. Sierra's own Classic_dedicated_server.bat
+# does not pass it. ONLINE=0 drops it.
+ARGS=()
+[ "$ONLINE" != "0" ] && ARGS+=(-online)
+ARGS+=(-dedicated)
 if [ -n "${TN_LOGIN:-}" ]; then
     ARGS+=(-login "$TN_LOGIN" "${TN_PASSWORD:-}")
 else
