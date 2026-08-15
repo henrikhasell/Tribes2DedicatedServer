@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test for the dedicated server image, over the engine's telnet console.
+"""Smoke test for the server and client images, over the engine's telnet console.
 
 Proves the container really hosts a game rather than merely starting: waits for
 the console, waits for $missionRunning, then asserts the launch mode, the mod
@@ -9,6 +9,14 @@ survived console_start.cs's parser and that prefs/serverPrefs.cs was read.
 With --game-port it also queries the UDP game port the way a server browser
 does, which is the only check that exercises the whole path a player takes:
 published port, Wine, engine, and back.
+
+--client checks the client image instead. There is no mission to wait for, so it
+waits for the shell to leave the startup screen and asserts $LaunchMode -- which
+is never "DedicatedServer" on a client, and tracks how it was launched:
+"Offline" under the image's default -nologin, "Connect" when CONNECT sent it
+straight to a server -- plus the mod path and the generated player alias. It
+needs no display of its own: the client image starts a private Xvfb when none is
+bind-mounted, which is what makes this runnable on a CI runner with no GPU.
 
 The console greets with "Enter Password:" and then evaluates TorqueScript at a
 "% " prompt. Output is asynchronous and sprinkled with NUL bytes, so every read
@@ -94,6 +102,37 @@ def wait_for_mission(args, sock):
     return None
 
 
+# The client's console answers well before the shell is usable, and the first
+# thing Canvas holds is the startup screen. Treating that as "booted" would pass
+# on a client that then hangs, so these names all count as still-loading.
+BOOTING_GUIS = {"", "StartupGui", "LoadingGui", "-1"}
+
+
+def wait_for_shell(args, sock):
+    """Poll the Canvas content until the client settles on a real GUI.
+
+    The client counterpart of wait_for_mission: same reconnect-on-starvation
+    shape, because the shell's first load blocks the console the same way a
+    mission load does.
+
+    Returns (sock, gui_name), or (None, None) on timeout.
+    """
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        if sock is not None:
+            try:
+                gui = evaluate(sock, "Canvas.getContent().getName()")
+                if gui is not None and gui not in BOOTING_GUIS:
+                    return sock, gui
+            except OSError:
+                sock.close()
+                sock = None
+        if sock is None:
+            sock = connect(args, min(30.0, max(1.0, deadline - time.time())))
+        time.sleep(args.poll)
+    return None, None
+
+
 def query_game_port(host, port, timeout=5.0):
     """Ask the game port for its server info, the way the browser does.
 
@@ -133,6 +172,19 @@ def main():
                     help="also query this UDP port for server info (0 to skip)")
     ap.add_argument("--expect-map", default="Katabatic",
                     help="map name the game port should report ('' to skip)")
+    ap.add_argument("--client", action="store_true",
+                    help="check a client image: wait for the shell rather than "
+                         "for a hosted mission")
+    ap.add_argument("--expect-gui", default="",
+                    help="GUI the client should settle on ('' for any, which "
+                         "still requires it to leave the startup screen)")
+    ap.add_argument("--expect-player", default="",
+                    help="substring required in $pref::Player0 ('' to skip)")
+    ap.add_argument("--expect-launch-mode", default="Offline",
+                    help="required $LaunchMode for a client ('' to skip); it "
+                         "tracks how the client was launched -- 'Offline' under "
+                         "the image's default -nologin, 'Connect' when CONNECT "
+                         "sent it straight to a server")
     args = ap.parse_args()
 
     sock = connect(args, 120.0)
@@ -141,28 +193,65 @@ def main():
         return 1
     print("console is up")
 
-    sock = wait_for_mission(args, sock)
-    if sock is None:
-        print(f"no mission running within {args.timeout:.0f}s", file=sys.stderr)
-        return 3
-    print("mission is running")
+    if args.client:
+        sock, gui = wait_for_shell(args, sock)
+        if sock is None:
+            print(f"client never reached its shell within {args.timeout:.0f}s",
+                  file=sys.stderr)
+            return 3
+        print(f"shell is up ({gui})")
 
-    checks = [
-        ("$LaunchMode", "DedicatedServer", True),
-        ("$Host::Dedicated", "1", True),
-        ("$Host::GameName", args.expect_name, True),
-        ("getModPaths()", args.expect_mod, False),
-    ]
+        # $LaunchMode is never "DedicatedServer" here, which is what proves a
+        # client is answering rather than a server. Its actual value tracks the
+        # login: the image's default -nologin lands on "Offline", so that is the
+        # default expectation rather than a fact about all clients.
+        checks = [
+            ("$LaunchMode", args.expect_launch_mode, True),
+            ("Canvas.getContent().getName()", args.expect_gui, True),
+            ("getModPaths()", args.expect_mod, False),
+            ("$pref::Player0", args.expect_player, False),
+        ]
+    else:
+        sock = wait_for_mission(args, sock)
+        if sock is None:
+            print(f"no mission running within {args.timeout:.0f}s",
+                  file=sys.stderr)
+            return 3
+        print("mission is running")
+
+        checks = [
+            ("$LaunchMode", "DedicatedServer", True),
+            ("$Host::Dedicated", "1", True),
+            ("$Host::GameName", args.expect_name, True),
+            ("getModPaths()", args.expect_mod, False),
+        ]
     failed = False
-    with sock:
+    try:
         for expr, want, exact in checks:
             if not want:
                 continue
-            got = evaluate(sock, expr)
+            got = None
+            # One reconnect on a silent console. A client that is joining a
+            # server starves it exactly the way a mission load does, and a
+            # no-answer would otherwise be reported as a failed assertion
+            # rather than as the timing artefact it is.
+            for attempt in (1, 2):
+                try:
+                    got = evaluate(sock, expr) if sock is not None else None
+                except OSError:
+                    got = None
+                if got is not None or attempt == 2:
+                    break
+                if sock is not None:
+                    sock.close()
+                sock = connect(args, 30.0)
             ok = (got == want) if exact else (got is not None and want in got)
             print(f"  {expr} = {got!r} "
                   f"({'ok' if ok else 'EXPECTED ' + repr(want)})")
             failed |= not ok
+    finally:
+        if sock is not None:
+            sock.close()
 
     if args.game_port:
         info = query_game_port(args.host, args.game_port)

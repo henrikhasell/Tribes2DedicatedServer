@@ -1,24 +1,30 @@
-# Tribes 2 dedicated server in Docker
+# Tribes 2 in Docker
 
 [![Build and publish](https://github.com/henrikhasell/Tribes2DedicatedServer/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/henrikhasell/Tribes2DedicatedServer/actions/workflows/docker-publish.yml)
 [![Docker Hub](https://img.shields.io/docker/v/henrikhasell/tribes2-dedicated-server?label=docker%20hub&sort=date)](https://hub.docker.com/r/henrikhasell/tribes2-dedicated-server)
 
-A headless [Tribes 2](https://en.wikipedia.org/wiki/Tribes_2) (2001) dedicated server,
-running the stock Sierra build under Wine with the
-[TribesNEXT](https://www.tribesnext.com/) 2025 QOL preview patch applied, and the
-engine's telnet console exposed for administration.
+[Tribes 2](https://en.wikipedia.org/wiki/Tribes_2) (2001) in containers: the stock
+Sierra build running under Wine with the [TribesNEXT](https://www.tribesnext.com/) 2025
+QOL preview patch applied, as a headless dedicated server *and* as a playable client.
 
-You do not need to own or install Tribes 2 to run it — the image contains the game.
+You do not need to own or install Tribes 2 to run either — the images contain the game.
 
 ## Getting it
 
-The image is published on Docker Hub as
-[`henrikhasell/tribes2-dedicated-server`](https://hub.docker.com/r/henrikhasell/tribes2-dedicated-server).
-Nothing else needs installing; Docker is the only requirement.
+Both images are published on Docker Hub and built from the same Dockerfile, off the
+same install. Nothing else needs installing; Docker is the only requirement.
+
+| Image | What it is | Size |
+|---|---|---|
+| [`henrikhasell/tribes2-dedicated-server`](https://hub.docker.com/r/henrikhasell/tribes2-dedicated-server) | Headless server. Renders nothing, plays nothing, hosts a mission on boot. | ~675 MB down, ~1.7 GB on disk |
+| [`henrikhasell/tribes2-client`](https://hub.docker.com/r/henrikhasell/tribes2-client) | The game itself, against your display, GPU and sound server. | Larger — it keeps the full game tree |
 
 ```sh
 docker pull henrikhasell/tribes2-dedicated-server:latest
+docker pull henrikhasell/tribes2-client:latest
 ```
+
+Both carry the same tags:
 
 | Tag | What it is |
 |---|---|
@@ -26,8 +32,8 @@ docker pull henrikhasell/tribes2-dedicated-server:latest
 | `sha-<short>` | The build from one specific commit — pin this if you want reproducibility |
 | `1.2`, `1.2.3` | Published when a `v*` tag is pushed |
 
-It is about 675 MB to download and ~1.7 GB on disk: it carries a 32-bit Wine
-installation plus the game.
+The rest of this section is about the server; [Running the client](#running-the-client)
+covers the other one.
 
 ## Running it
 
@@ -87,7 +93,7 @@ docker run -d --name t2-ctf   -p 28000:28000/udp -e MISSION_TYPE=CTF   henrikhas
 docker run -d --name t2-siege -p 28001:28000/udp -e MISSION_TYPE=Siege -e MAP=Gauntlet henrikhasell/tribes2-dedicated-server
 ```
 
-Every setting is an environment variable — see [Configuration](#configuration) below.
+Every setting is an environment variable — see [Server configuration](#server-configuration) below.
 There are no volumes and no config files to edit: restart the container with different
 `-e` flags and that is the new configuration.
 
@@ -101,7 +107,116 @@ Contents of the image:
 | Base game (build 25034) | <https://www.the-construct.net/downloads/tribes2/tribes2gsi.exe> |
 | QOL patch (2025-09-22) | <https://www.tribesnext.com/files/TribesNEXT_20250922_preview.exe> |
 
-## Configuration
+## Running the client
+
+The client image is the same install with the graphics and audio the server throws
+away, wired to your machine rather than to a framebuffer. It needs three things from
+the host: an X display, a sound socket, and — if you want it to be playable rather than
+merely correct — a GPU.
+
+```sh
+# X11 access. Mounting the socket alone is not enough when the server uses
+# MIT-MAGIC-COOKIE auth: the container's hostname won't match the cookie, so
+# convert it to a FamilyWild ("ffff") entry first. The `touch` matters — if the
+# file doesn't exist when `docker run` starts, the daemon creates the bind-mount
+# source as a root-owned *directory* and xauth then silently refuses to write it.
+touch ~/.tribes2-xauth
+xauth nlist "$DISPLAY" | sed -e 's/^..../ffff/' | xauth -f ~/.tribes2-xauth nmerge -
+chmod 644 ~/.tribes2-xauth
+
+docker run --rm -it --name tribes2-client \
+  --gpus all \
+  --device /dev/dri \
+  -v /usr/lib32:/opt/nvidia-lib32:ro \
+  -e DISPLAY="$DISPLAY" \
+  -e XAUTHORITY=/tmp/xauth \
+  -v ~/.tribes2-xauth:/tmp/xauth:ro \
+  -v /tmp/.X11-unix:/tmp/.X11-unix \
+  -v "${XDG_RUNTIME_DIR}/pulse/native:/tmp/pulse-native" \
+  -e PULSE_SERVER=unix:/tmp/pulse-native \
+  -e PLAYER_NAME="YourName" \
+  henrikhasell/tribes2-client:latest
+```
+
+It logs the renderer it ended up with on the first line or two, which is the thing to
+read if the game feels slow:
+
+```
+>> rendering on NVIDIA GeForce RTX 2060 SUPER/PCIe/SSE2
+```
+
+To join a server straight from the command line, set `CONNECT`:
+
+```sh
+docker run --rm -it ... -e CONNECT=192.168.1.10:28000 henrikhasell/tribes2-client
+```
+
+The container also runs without any of it — no display, no GPU — on its own Xvfb and
+Mesa's software rasteriser. That is slow, and it is how CI tests the image, but it is
+also how you drive the client over the telnet console without watching it.
+
+One display that will *not* work: an X socket that only relays bytes, such as an
+`ssh -X` forward or a `socat` proxy. GLX direct rendering passes file descriptors over
+the socket with `SCM_RIGHTS`, and a relay cannot carry those, so the GL probe times out
+and the client falls back to software rendering. It says so when it happens rather than
+hanging, which is what it used to do.
+
+### About that `/opt/nvidia-lib32` mount
+
+`Tribes2.exe` is a 32-bit binary, and `--gpus all` on its own does not give a 32-bit
+process hardware GL. Measured against nvidia-container-toolkit 1.19.1 in its default
+`mode = "auto"`: the runtime injects only the 64-bit driver, the CDI spec it generates
+contains no 32-bit library at all, `nvidia-ctk cdi generate` does not discover
+`/usr/lib32` either, and adding `compat32` to `NVIDIA_DRIVER_CAPABILITIES` changes
+nothing because CDI mode never reads it. The symptom is a container where `nvidia-smi`
+cheerfully reports your GPU while the game runs on llvmpipe.
+
+So the host's 32-bit driver directory is bind-mounted instead, and the entrypoint
+symlinks only its NVIDIA libraries onto the loader path — never the directory itself,
+which is your distribution's entire 32-bit library tree. It is `/usr/lib32` on Arch and
+`/usr/lib/i386-linux-gnu` on Debian, and it only exists if the driver's 32-bit package
+is installed (`lib32-nvidia-utils`, `libnvidia-gl-*:i386`).
+
+On AMD and Intel none of this applies: `--device /dev/dri` and the Mesa drivers in the
+image are enough, and the mount can be left off.
+
+Set `REQUIRE_HW_ACCEL=1` to make the container refuse to start rather than fall back to
+software rendering — useful when a silently slow game would be worse than a failure.
+
+### Client configuration
+
+Same principle as the server: everything comes from the environment, and the entrypoint
+writes `prefs/ClientPrefs.cs` from it at every start.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PLAYER_NAME` | `Player` | Your in-game alias |
+| `PLAYER_RACE` / `PLAYER_SKIN` / `PLAYER_VOICE` | `Human Male` / `baseb` / `Male1` | The rest of `$pref::Player0` |
+| `MOD` | `Classic` | Mod to launch; set to `""` for stock `base` |
+| `CONNECT` | *(empty)* | `host:port` to join on boot; empty stops at the shell |
+| `SCREEN_SIZE` | `1024x768` | Wine virtual desktop, and the private Xvfb when there is one |
+| `SCREEN_DEPTH` | `32` | Wine's `ScreenDepth` — see [below](#why-the-colour-depth-is-a-wine-setting) |
+| `REQUIRE_HW_ACCEL` | `0` | `1` refuses to start without hardware acceleration |
+| `PULSE_SERVER` | *(empty)* | Standard PulseAudio variable; unset means a silent game |
+| `CLIENT_PREFS_EXTRA` | *(empty)* | Raw TorqueScript appended to `ClientPrefs.cs`, one statement per line |
+| `TELNET_PORT` / `TELNET_PASSWORD` / `TELNET_LISTEN_PASSWORD` | `2323` / *(generated)* / `listen` | As on the server |
+| `TN_LOGIN` / `TN_PASSWORD` | *(empty)* | Log in to a TribesNEXT account instead of skipping the login |
+| `NO_LOGIN` | `1` | `0` drops `-nologin` without supplying an account |
+| `EXTRA_ARGS` | *(empty)* | Extra `Tribes2.exe` switches |
+| `CLEAN_DSO` | `1` | Delete stale compiled scripts at start |
+
+### Why the colour depth is a Wine setting
+
+The client asks Wine for a 32-bit visual through the prefix registry
+(`HKCU\Software\Wine\X11 Driver` → `ScreenDepth`) rather than through the X server,
+because the X server cannot be asked: Xvfb refuses a depth-32 root screen outright
+(`Fatal server error: Couldn't add screen 0`), with or without `-pixdepths`. Wine's X11
+driver reads that value and uses it to choose its default visual — with
+`WINEDEBUG=+x11drv`, `init_visuals` picks the depth-24 visual without it and the 32-bit
+ARGB visual with it. A real X server, Xwayland and Xvfb all offer a 32-bit visual
+regardless of their root depth, so this works headless too.
+
+## Server configuration
 
 Everything is set through the environment. On every start the entrypoint writes
 `prefs/serverPrefs.cs` from these variables, so a container is fully described by its
@@ -147,47 +262,73 @@ localhost (as the examples do) or to a private network, never to the internet. I
 `TELNET_PASSWORD` is unset a random one is generated and printed to the log, so no
 image ever ships with a known default.
 
-Connect with any telnet client, or use the non-interactive client from the
-[tribes2-modding skill](https://github.com/henrikhasell/tribes2-modding-skill):
+Connect with any telnet client. The console greets with `Enter Password:`, and after
+the password it evaluates TorqueScript at a `%` prompt:
 
-```sh
-python3 scripts/t2console.py --port 2323 --password secret \
-  'echo($Host::GameName);' 'echo($Host::Map);' 'echo($missionRunning);'
-
-# Change map without restarting the container:
-python3 scripts/t2console.py --port 2323 --password secret \
-  'CreateServer("Damnation", "CTF");' --until '$missionRunning'
+```console
+$ telnet localhost 2323
+Enter Password: secret
+% echo($Host::GameName);
+My Tribes 2 Server
+% echo($missionRunning);
+1
+% CreateServer("Damnation", "CTF");     # change map without restarting
 ```
 
-`.github/scripts/t2check.py` in this repo is a self-contained version of the same
-protocol handling, used as the CI smoke test. It also queries the UDP game port with a
-Torque `GameInfoRequest` the way a server browser does, which is the one check that
-exercises the whole path a player takes:
+Output arrives asynchronously and is sprinkled with NUL bytes, which is worth knowing
+if you script against it. `.github/scripts/t2check.py` in this repo handles that and is
+used as the CI smoke test; it also queries the UDP game port with a Torque
+`GameInfoRequest` the way a server browser does, which is the one check that exercises
+the whole path a player takes:
 
 ```sh
 python3 .github/scripts/t2check.py --port 2323 --password secret --game-port 28000
+
+# The client image has its own mode, which waits for the shell instead of a mission:
+python3 .github/scripts/t2check.py --client --port 2323 --password secret
 ```
 
 ## Building it yourself
 
 ```sh
-docker build -t tribes2-dedicated-server .
+docker buildx build -t tribes2-dedicated-server .                # the server
+
+docker buildx build --target client --build-arg SLIM_ASSETS=0 \
+                    -t tribes2-client .                          # the client
 ```
 
-Expect this to take a while: it downloads a 564 MB installer and drives two Windows
-installers under Wine. The finished image is around 1.68 GB. To iterate without
-re-downloading, serve a local copy of the installer and point the build at it:
+One Dockerfile, three stages: a builder that installs the game and applies the patch,
+and one runtime stage per image on top of it.
+
+**BuildKit is required** — that is what `buildx` above is for, and it is not optional.
+BuildKit builds only the stages the requested target needs, so asking for the server
+never touches the client stage. The legacy builder walks every stage in the file
+regardless of the target, so it builds the client stage during a server build and stops
+on that stage's asset guard. If `docker buildx version` fails, install the plugin
+(`docker-buildx` on Arch, `docker-buildx-plugin` on Debian/Ubuntu).
+
+`SLIM_ASSETS=0` is not optional for the client either. The asset deletion happens in the
+shared builder, so `--target client` on its own would produce a client with no textures,
+skins or audio; the client stage checks for them and fails the build rather than
+shipping that.
+
+Expect either to take a while: it downloads a 564 MB installer and drives two Windows
+installers under Wine. The finished server image is around 1.68 GB; the client is larger
+because it keeps the full game tree. To iterate without re-downloading, serve a local
+copy of the installer and point the build at it:
 
 ```sh
-docker build --build-arg BASE_INSTALLER_URL=http://192.168.1.10:8000/tribes2gsi.exe .
+docker buildx build --build-arg BASE_INSTALLER_URL=http://192.168.1.10:8000/tribes2gsi.exe .
 ```
 
 Other build args: `PATCH_URL`, `WINE_VERSION`, `WINEARCH`, `DEBIAN_TAG`, `SLIM_ASSETS`.
 
-### Why the image is not bigger
+### Why the server image is not bigger
 
 Most of what a naive build installs is unreachable for a headless server, so the
-Dockerfile removes it. Build with `--build-arg SLIM_ASSETS=0` to keep the full game tree.
+Dockerfile removes it — everything in this section is about the *server* image. Build
+with `--build-arg SLIM_ASSETS=0` to keep the full game tree, which is what the client
+stage does.
 
 - **Wine's PE builtins are shipped with DWARF debug sections.** Stripping them, together
   with dropping the 64-bit half below, takes `/opt/wine-stable` from 1.5 GB to 250 MB.
@@ -285,16 +426,41 @@ this build, most of them non-obvious:
   still there on the second start of a container: the socket is indistinguishable from a
   live display by name alone, so Xvfb got skipped and Wine had nothing to talk to, and the
   lock makes Xvfb refuse to start at all (`Server is already active for display 99`).
-  Together they are why `docker restart` used to leave a container dead. The entrypoint now
-  clears both instead of trusting them, which cannot touch a display bind-mounted in from
-  the host — `rm` is refused there, so mounting in a real display still works.
+  Together they are why `docker restart` used to leave a container dead. Both entrypoints
+  clear them — but only when `/tmp/.X11-unix` is *not* a bind mount, which they check in
+  `/proc/self/mountinfo`.
+- **A container can delete the host's X socket, and the permissions do not stop it.** The
+  obvious assumption — that an unprivileged container cannot unlink a root-owned
+  directory's contents — is wrong: `/tmp/.X11-unix` is world-writable with the sticky bit,
+  the socket belongs to the desktop user, and a container running as that same uid (1000,
+  which is what both images use) may therefore remove it. Watched happen: the host's
+  socket vanished, the container's own Xvfb bound the path in its place, and killing the
+  container left a dead socket file that refused connections. Nothing on the host looked
+  broken, because libX11 prefers the abstract socket (`@/tmp/.X11-unix/X1`) — only the
+  next container to mount the display found out. Hence the mountinfo check above.
+- **`$LaunchMode` says how the process was started.** `DedicatedServer` for the server;
+  on a client it is `Offline` under `-nologin` and `Connect` when `-connect` sent it
+  straight to a server. It is the cheapest way to tell over the console which of the two
+  images is answering.
+- **The client's shell is not up when the console is.** The console answers during
+  `StartupGui`, well before anything is usable, and the client then settles on
+  `TrainingGui` (or `GameGui` → `PlayGui` when joining). A mission load starves the
+  console the same way it does on the server, so anything scripted against a booting
+  client has to be prepared to reconnect — `t2check.py` does.
 
 ## CI
 
 `.github/workflows/docker-publish.yml` builds on every push to `main`, on `v*` tags and
-on pull requests, runs the smoke test against the built image, and pushes to Docker Hub
-as `henrikhasell/tribes2-dedicated-server` (`latest`, `sha-<short>`, and semver tags for
-releases). Pull requests build and test but do not push.
+on pull requests, runs a smoke test against each built image, and pushes both to Docker
+Hub (`latest`, `sha-<short>`, and semver tags for releases). Pull requests build and test
+but do not push.
+
+Two jobs, one per image, so a client failure does not hold up publishing the server:
+
+| Job | Image | Smoke test |
+|---|---|---|
+| `build` | `henrikhasell/tribes2-dedicated-server` | Waits for `$missionRunning`, checks the launch mode, mod path and server name, and queries the UDP game port the way a browser does |
+| `client` | `henrikhasell/tribes2-client` | Waits for the shell, checks the launch mode, mod path and generated player alias. Runs headless on the container's own Xvfb and llvmpipe — the runner has no display and no GPU, which is exactly why the image only *warns* about software rendering instead of refusing to start |
 
 It needs two repository secrets: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub
 personal access token with write access).

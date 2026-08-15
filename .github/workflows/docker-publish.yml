@@ -14,6 +14,7 @@ on:
 
 env:
   IMAGE: henrikhasell/tribes2-dedicated-server
+  IMAGE_CLIENT: henrikhasell/tribes2-client
 
 jobs:
   build:
@@ -90,6 +91,87 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  # The client image out of the same Dockerfile. A separate job rather than more
+  # steps in `build`: it needs its own disk headroom (it keeps the full game
+  # tree, which is the part the server build deletes) and there is no reason for
+  # a client failure to hold up publishing the server.
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Derive tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_CLIENT }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: client
+          # Not optional: the asset deletion happens in the shared builder, and
+          # the client stage has a guard that fails the build without this.
+          build-args: SLIM_ASSETS=0
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
+
+      - name: Smoke test the client
+        # No display and no GPU: the runner has neither, so the container starts
+        # its own Xvfb and renders in software. REQUIRE_HW_ACCEL stays 0, which
+        # is the default -- this asserts the image still boots and reaches its
+        # shell on a machine with no graphics at all.
+        run: |
+          set -euo pipefail
+          IMAGE_REF="$(echo '${{ steps.meta.outputs.tags }}' | head -n1)"
+          docker run -d --name t2-client-smoke \
+            -e TELNET_PASSWORD=smoketest \
+            -e PLAYER_NAME="CI smoke test" \
+            -p 2323:2323 "$IMAGE_REF"
+          trap 'docker logs t2-client-smoke || true; docker rm -f t2-client-smoke || true' EXIT
+          python3 .github/scripts/t2check.py --client \
+            --port 2323 --password smoketest \
+            --expect-player "CI smoke test" \
+            --expect-gui TrainingGui
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: client
+          build-args: SLIM_ASSETS=0
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

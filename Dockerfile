@@ -1,33 +1,48 @@
-# Tribes 2 (2001) dedicated server: stock Sierra build + the TribesNEXT 2025 QOL
-# preview patch, running under Wine.
+# Tribes 2 (2001): stock Sierra build + the TribesNEXT 2025 QOL preview patch,
+# running under Wine. Two images come out of this file, sharing one install.
 #
 #   base game : https://www.the-construct.net/downloads/tribes2/tribes2gsi.exe
 #   patch     : https://www.tribesnext.com/files/TribesNEXT_20250922_preview.exe
 #   game exe  : $WINEPREFIX/drive_c/Dynamix/Tribes2/GameData/Tribes2.exe
 #
-# Build (classic builder is fine; no BuildKit features are used). The two
-# installers are fetched and deleted inside their own RUN, so neither the
-# 564 MB CD image nor the patcher ends up in a layer:
+# Build. BuildKit is required -- `docker buildx build`, or a docker whose default
+# builder is BuildKit. The two installers are fetched and deleted inside their
+# own RUN, so neither the 564 MB CD image nor the patcher ends up in a layer:
 #
-#   docker build -t tribes2-dedicated-server .
+#   docker buildx build -t tribes2-dedicated-server .          # the server
+#   docker buildx build --target client --build-arg SLIM_ASSETS=0 \
+#                       -t tribes2-client .                    # the client
+#
+# The BuildKit requirement is what makes two images out of one file practical:
+# it builds only the stages the target actually needs, so asking for the server
+# never touches the client stage. The legacy builder walks every stage in the
+# file regardless of the target, which means it builds the client stage during a
+# server build and stops on that stage's SLIM_ASSETS guard. If you are on a
+# docker without buildx installed, install it (Arch: docker-buildx, Debian:
+# docker-buildx-plugin) rather than working around this.
 #
 # To avoid re-downloading the big one on every rebuild, serve a local copy:
-#   docker build --build-arg BASE_INSTALLER_URL=http://host:8000/tribes2gsi.exe .
+#   docker buildx build --build-arg BASE_INSTALLER_URL=http://host:8000/tribes2gsi.exe .
 #
-# This is a *server* image: it renders nothing and plays nothing, so the 32-bit
-# GL and audio userspace a client image needs is deliberately absent, and Wine
-# is reduced to its 32-bit half (see docker/install-wine.sh). Wine still wants a
-# display to initialise its driver -- the game exits immediately without one --
-# so the entrypoint starts a private Xvfb; that is the only nod to graphics.
+# The *server* image renders nothing and plays nothing, so the 32-bit GL and
+# audio userspace is deliberately absent from it and Wine is reduced to its
+# 32-bit half (see docker/install-wine.sh). Wine still wants a display to
+# initialise its driver -- the game exits immediately without one -- so the
+# entrypoint starts a private Xvfb; that is the server's only nod to graphics.
+# The *client* image adds that userspace back and is meant to run against a real
+# display, GPU and sound server. Both keep the 32-bit-only Wine: the game is a
+# 32-bit binary either way.
 #
-# Two stages, purely so the runtime image never carries build tooling: curl and
-# gpg (fetching installers and the WineHQ key), p7zip-full (the patcher's
-# fallback unpack) and binutils (the strip) all stay in the builder. The final
-# stage installs the same pinned Wine and copies the finished prefix across.
+# Three stages. Two of them are runtimes, one per image, and neither carries
+# build tooling: curl and gpg (fetching installers and the WineHQ key),
+# p7zip-full (the patcher's fallback unpack) and binutils (the strip) all stay
+# in the builder, whose finished prefix is copied forward. The server stage is
+# last, so a bare `docker buildx build .` still means the server and the client stage
+# is skipped unless asked for by name.
 #
-# Nothing is persisted. Prefs are regenerated from the environment on every
-# start (see docker/entrypoint.sh), so a container is fully described by its
-# `docker run` flags.
+# Nothing is persisted in either. Prefs are regenerated from the environment on
+# every start (docker/entrypoint.sh, docker/entrypoint-client.sh), so a
+# container is fully described by its `docker run` flags.
 
 ARG DEBIAN_TAG=bookworm-20260713-slim
 
@@ -149,6 +164,119 @@ RUN printf '%s\n' \
         '$pref::Player::Count = 1;' \
         '$pref::Player::Current = "0";' \
         > "${GAME_DIR}/GameData/base/prefs/ClientPrefs.cs"
+
+# ---------------------------------------------------------------------------
+# client: the other half of the same install -- a playable game rather than a
+# headless server. Same builder, same Wine, same prefix; what differs is that
+# this one renders and makes noise, so it carries the 32-bit GL and audio
+# userspace the server stage deliberately omits.
+#
+# Not the default stage: it sits above the server so `docker buildx build .` still
+# produces the server, and the builder is only run once for either.
+#
+#   docker buildx build --target client --build-arg SLIM_ASSETS=0 -t tribes2-client .
+#
+# SLIM_ASSETS=0 is not optional. The asset deletion happens in the builder, so
+# --target client on its own would hand you a client with no textures, skins or
+# audio; the guard below turns that into a build failure rather than a puzzling
+# game. It is the same reflex as install-base-game.sh asserting build 25034.
+# ---------------------------------------------------------------------------
+FROM debian:${DEBIAN_TAG} AS client
+
+ARG WINE_VERSION=11.0.0.0~bookworm-1
+ARG WINEARCH=win32
+
+ENV WINEPREFIX=/opt/tribes2/prefix \
+    WINEARCH=${WINEARCH} \
+    WINEDEBUG=-all \
+    WINEDLLOVERRIDES=mscoree=d;mshtml=d \
+    GAME_DIR=/opt/tribes2/prefix/drive_c/Dynamix/Tribes2
+
+COPY --from=builder /etc/apt/keyrings/winehq-archive.gpg /etc/apt/keyrings/
+COPY --from=builder /etc/apt/sources.list.d/winehq.list /etc/apt/sources.list.d/
+COPY docker/install-wine.sh /usr/local/bin/
+
+RUN set -eux; \
+    dpkg --add-architecture i386; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates xvfb xauth procps; \
+    chmod +x /usr/local/bin/install-wine.sh; \
+    install-wine.sh "${WINE_VERSION}"
+
+# The graphics and audio userspace install-wine.sh leaves out, all i386 because
+# Tribes2.exe is a 32-bit binary and can link nothing else. Its own apt run
+# rather than an argument to install-wine.sh: that script is shared with the
+# server stage, where every one of these packages is dead weight. Note the
+# apt-get update -- install-wine.sh ends by clearing /var/lib/apt/lists.
+#
+#   libglx0 / libegl1   GLVND dispatch. On an NVIDIA host the vendor library
+#                       arrives at run time (see entrypoint-client.sh) and GLVND
+#                       resolves to it; the dispatch half must already be here.
+#   mesa-utils          for glxinfo, and deliberately the *32-bit* build: it is
+#                       the only probe that measures the stack the game will
+#                       use. A 64-bit glxinfo can report a healthy GL while the
+#                       32-bit side has no driver at all.
+#   libgl1-mesa-dri     hardware rendering on AMD/Intel through --device
+#                       /dev/dri, and the software fallback everywhere else.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libgl1:i386 \
+        libglx0:i386 \
+        libegl1:i386 \
+        libglx-mesa0:i386 \
+        libgl1-mesa-dri:i386 \
+        mesa-utils:i386 \
+        libpulse0:i386 \
+        libasound2:i386 \
+        libxcursor1:i386 libxi6:i386 libxrandr2:i386 libxrender1:i386; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    useradd -m -u 1000 -s /bin/bash wineuser; \
+    install -d -o wineuser -g wineuser /opt/tribes2
+
+COPY docker/entrypoint-client.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/entrypoint-client.sh
+
+USER wineuser
+ENV HOME=/home/wineuser
+
+COPY --from=builder --chown=wineuser:wineuser \
+     /opt/tribes2/prefix /opt/tribes2/prefix
+
+# The SLIM_ASSETS guard. textures.vl2 is the cheapest thing to test for and the
+# most obviously fatal to a client; audio.vl2 catches the case where someone
+# trims the deletion list rather than the flag.
+RUN set -eu; \
+    for f in base/textures.vl2 base/skins.vl2 base/audio.vl2 base/voice.vl2; do \
+        if [ ! -f "${GAME_DIR}/GameData/${f}" ]; then \
+            echo "!! ${f} is missing: this is a server build, not a client one." >&2; \
+            echo "!! Build the client stage with --build-arg SLIM_ASSETS=0." >&2; \
+            exit 1; \
+        fi; \
+    done
+
+# What the NVIDIA container runtime injects when the container is started with
+# --gpus all. The default capability set is compute+utility, which gets you
+# nvidia-smi and no GL whatsoever; "graphics" is what brings in libGLX_nvidia
+# and the vendor configs. "compat32" asks for the 32-bit halves -- and does not
+# get them, on the toolkit tested against; entrypoint-client.sh explains what
+# actually supplies those. Declared here so a plain `docker run --gpus all`
+# behaves, and inert on a host with no NVIDIA runtime hook.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=graphics,display,utility,compat32
+
+# Display for the private Xvfb the entrypoint starts when no host display is
+# bind-mounted in.
+ENV DISPLAY=:99
+
+# The engine's telnet console. No game port: a client's traffic is outbound.
+EXPOSE 2323/tcp
+
+WORKDIR /opt/tribes2/prefix/drive_c/Dynamix/Tribes2/GameData
+ENTRYPOINT ["/usr/local/bin/entrypoint-client.sh"]
 
 # ---------------------------------------------------------------------------
 # runtime: same Wine, the finished prefix, and nothing that only the build used.

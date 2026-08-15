@@ -18,3 +18,49 @@ services:
       ADMIN_PASSWORD: "change-me"
       # Leave TELNET_PASSWORD unset and one is generated per start and logged.
       TELNET_PASSWORD: "change-me-too"
+
+  # The game itself, against this machine's display, GPU and sound server.
+  # Commented out because it is not something you leave running, and because it
+  # needs the host's X cookie converted to a FamilyWild entry first -- see
+  # "Running the client" in the README, which explains every line below.
+  #
+  #   touch ~/.tribes2-xauth
+  #   xauth nlist "$DISPLAY" | sed -e 's/^..../ffff/' | xauth -f ~/.tribes2-xauth nmerge -
+  #   chmod 644 ~/.tribes2-xauth
+  #   docker compose run --rm tribes2-client
+  #
+  # tribes2-client:
+  #   image: henrikhasell/tribes2-client:latest
+  #   # Or build it yourself -- SLIM_ASSETS=0 is required for the client stage:
+  #   # build:
+  #   #   context: .
+  #   #   target: client
+  #   #   args:
+  #   #     SLIM_ASSETS: "0"
+  #   container_name: tribes2-client
+  #   environment:
+  #     PLAYER_NAME: "YourName"
+  #     MOD: "Classic"
+  #     DISPLAY: "${DISPLAY}"
+  #     XAUTHORITY: /tmp/xauth
+  #     PULSE_SERVER: unix:/tmp/pulse-native
+  #     # Join a server on boot; leave unset to stop at the main menu. The
+  #     # service name works if the server above is running in this project.
+  #     # CONNECT: "tribes2:28000"
+  #     # Refuse to start rather than fall back to software rendering:
+  #     # REQUIRE_HW_ACCEL: "1"
+  #   volumes:
+  #     - ~/.tribes2-xauth:/tmp/xauth:ro
+  #     - /tmp/.X11-unix:/tmp/.X11-unix
+  #     - ${XDG_RUNTIME_DIR}/pulse/native:/tmp/pulse-native
+  #     # NVIDIA only, and not optional there: the container runtime injects the
+  #     # 64-bit driver only, and the game is a 32-bit binary. /usr/lib32 on
+  #     # Arch, /usr/lib/i386-linux-gnu on Debian.
+  #     - /usr/lib32:/opt/nvidia-lib32:ro
+  #   devices:
+  #     - /dev/dri:/dev/dri        # AMD/Intel, and harmless on NVIDIA
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - capabilities: [gpu]   # the compose spelling of --gpus all
