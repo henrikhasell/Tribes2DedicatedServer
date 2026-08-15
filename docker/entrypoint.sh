@@ -67,11 +67,18 @@ XSOCK="/tmp/.X11-unix/X${d}"
 #   the lock, /tmp/.X99-lock, holds the pid of the server that made it, and Xvfb
 #   refuses to start over it with "Server is already active for display 99".
 #
-# Clearing both is safe for the bind-mounted case this section is written around: a
-# mounted socket cannot be unlinked from in here (docker makes /tmp/.X11-unix root's
-# for the mount, so rm gets EPERM, and a mountpoint itself gives EBUSY), and that
-# refusal is exactly what keeps a mounted display alive. Verified both ways.
-rm -f "$XSOCK" "/tmp/.X${d}-lock" 2>/dev/null || true
+# Clearing them is only safe in our own /tmp. An earlier version of this did it
+# unconditionally, on the theory that a mounted host display is protected by its
+# permissions -- it is not. /tmp/.X11-unix is world-writable with the sticky bit
+# and the host's socket belongs to the desktop user, so a container running as
+# that same uid may unlink it, and one was observed doing exactly that: the
+# host's socket vanished, a private Xvfb bound the path in its place, and the
+# leftover file refused connections after the container died. Nothing on the host
+# appeared broken, because libX11 prefers the abstract socket -- only the next
+# container to mount the display found out.
+if ! grep -q ' /tmp/\.X11-unix ' /proc/self/mountinfo 2>/dev/null; then
+    rm -f "$XSOCK" "/tmp/.X${d}-lock" 2>/dev/null || true
+fi
 
 if [ ! -S "$XSOCK" ]; then
     Xvfb "${DISPLAY}" -screen 0 640x480x16 &
