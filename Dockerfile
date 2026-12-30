@@ -1,3 +1,7 @@
+# check=skip=FromPlatformFlagConstDisallowed
+# (The amd64 pins are deliberate: the game installers and box64's cross-compile
+# run on amd64 whatever the target is.)
+#
 # Tribes 2 (2001) dedicated server: stock Sierra build + the TribesNEXT 2025 QOL
 # preview patch, running under Wine.
 #
@@ -5,11 +9,20 @@
 #   patch     : https://www.tribesnext.com/files/TribesNEXT_20250922_preview.exe
 #   game exe  : $WINEPREFIX/drive_c/Dynamix/Tribes2/GameData/Tribes2.exe
 #
-# Build (classic builder is fine; no BuildKit features are used). The two
-# installers are fetched and deleted inside their own RUN, so neither the
-# 564 MB CD image nor the patcher ends up in a layer:
+# Build with BuildKit (the default builder), which picks the runtime stage for
+# the target architecture. The two installers are fetched and deleted inside
+# their own RUN, so neither the 564 MB CD image nor the patcher ends up in a
+# layer:
 #
 #   docker build -t tribes2-dedicated-server .
+#
+# For arm64 (a Raspberry Pi 4, say), from an amd64 machine with QEMU binfmt:
+#
+#   docker buildx build --platform linux/arm64 -t tribes2-dedicated-server:arm64 .
+#
+# The game is installed by an amd64 stage on every platform, since the
+# installers have to run under Wine. On arm64 the server then runs x86_64 Wine
+# under box64, see the runtime-arm64 stage.
 #
 # To avoid re-downloading the big one on every rebuild, serve a local copy:
 #   docker build --build-arg BASE_INSTALLER_URL=http://host:8000/tribes2gsi.exe .
@@ -20,21 +33,26 @@
 # display to initialise its driver -- the game exits immediately without one --
 # so the entrypoint starts a private Xvfb; that is the only nod to graphics.
 #
-# Two stages, purely so the runtime image never carries build tooling: curl and
+# Several stages, so the runtime image never carries build tooling: curl and
 # gpg (fetching installers and the WineHQ key), p7zip-full (the patcher's
-# fallback unpack) and binutils (the strip) all stay in the builder. The final
-# stage installs the same pinned Wine and copies the finished prefix across.
+# fallback unpack) and binutils (the strip) all stay in the builder. The
+# runtime stage installs the same pinned Wine (runtime-amd64), or box64 and the
+# x86_64 build of that Wine (runtime-arm64), and the final stage copies the
+# finished prefix across.
 #
 # Nothing is persisted. Prefs are regenerated from the environment on every
 # start (see docker/entrypoint.sh), so a container is fully described by its
 # `docker run` flags.
 
 ARG DEBIAN_TAG=bookworm-20260713-slim
+# Set by BuildKit to the architecture being built; selects the runtime stage.
+ARG TARGETARCH
 
 # ---------------------------------------------------------------------------
 # builder: install Wine, install the game, apply the patch.
+# Always amd64: the prefix it makes is the same data on every platform.
 # ---------------------------------------------------------------------------
-FROM debian:${DEBIAN_TAG} AS builder
+FROM --platform=linux/amd64 debian:${DEBIAN_TAG} AS builder
 
 # WineHQ stable for bookworm. Pinned: winehq-stable pulls its wine-stable /
 # wine-stable-i386 / wine-stable-amd64 deps at the exact same version, and the
@@ -151,18 +169,16 @@ RUN printf '%s\n' \
         > "${GAME_DIR}/GameData/base/prefs/ClientPrefs.cs"
 
 # ---------------------------------------------------------------------------
-# runtime: same Wine, the finished prefix, and nothing that only the build used.
+# runtime-amd64: the same 32-bit Wine the builder used.
 # ---------------------------------------------------------------------------
-FROM debian:${DEBIAN_TAG}
+FROM debian:${DEBIAN_TAG} AS runtime-amd64
 
 ARG WINE_VERSION=11.0.0.0~bookworm-1
 ARG WINEARCH=win32
 
-ENV WINEPREFIX=/opt/tribes2/prefix \
-    WINEARCH=${WINEARCH} \
-    WINEDEBUG=-all \
-    WINEDLLOVERRIDES=mscoree=d;mshtml=d \
-    GAME_DIR=/opt/tribes2/prefix/drive_c/Dynamix/Tribes2
+# The prefix's architecture; set here, not in the final stage, because the
+# arm64 runtime's WoW64 Wine refuses WINEARCH=win32 outright.
+ENV WINEARCH=${WINEARCH}
 
 # The repo definition is copied rather than re-fetched, which is what keeps curl
 # and gpg out of this stage.
@@ -178,6 +194,145 @@ RUN set -eux; \
     chmod +x /usr/local/bin/install-wine.sh; \
     install-wine.sh "${WINE_VERSION}"
 
+# ---------------------------------------------------------------------------
+# box64: x86_64 emulator for the arm64 image, cross-compiled on amd64.
+# ---------------------------------------------------------------------------
+FROM --platform=linux/amd64 debian:${DEBIAN_TAG} AS box64
+
+# Pinned to a release tag. ARM64 is the generic target: it runs on the Cortex-A53
+# and A72 of Pi-class boards as well as on newer cores, where a board-specific
+# target would assume CPU features the older ones lack. ARM64 turns the dynarec
+# on. BOX32 (32-bit Linux programs) is off: the game's 32-bit code runs through
+# Wine's WoW64, which needs only box64.
+ARG BOX64_VERSION=v0.4.4
+
+# The install also leaves desktop and shell helpers nothing here uses, which go.
+# Its binfmt.d entry stays as a record; a container cannot register it, so the
+# wrappers in runtime-arm64 call box64 directly.
+
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates git cmake make python3 \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross; \
+    git clone --depth 1 --branch "${BOX64_VERSION}" \
+        https://github.com/ptitSeb/box64 /src/box64; \
+    cmake -S /src/box64 -B /src/build \
+        -D CMAKE_SYSTEM_NAME=Linux \
+        -D CMAKE_SYSTEM_PROCESSOR=aarch64 \
+        -D CMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+        -D CMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+        -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+        -D ARM64=ON -D BOX32=OFF; \
+    make -C /src/build -j"$(nproc)"; \
+    make -C /src/build install DESTDIR=/out; \
+    aarch64-linux-gnu-strip --strip-debug /out/usr/local/bin/box64; \
+    rm -rf /out/usr/local/share/applications /out/usr/local/bin/box64-configurator \
+           /out/usr/local/bin/box64-bash /out/usr/local/bin/box64-python \
+           /out/usr/local/share/box64
+
+# ---------------------------------------------------------------------------
+# wine-wow64: x86_64 Wine for the arm64 image, unpacked where it can run.
+# ---------------------------------------------------------------------------
+FROM --platform=linux/amd64 debian:${DEBIAN_TAG} AS wine-wow64
+
+ARG WINE_VERSION=11.0.0.0~bookworm-1
+
+COPY --from=builder /etc/apt/keyrings/winehq-archive.gpg /etc/apt/keyrings/
+COPY --from=builder /etc/apt/sources.list.d/winehq.list /etc/apt/sources.list.d/
+COPY docker/install-wine-wow64.sh /usr/local/bin/
+
+RUN set -eux; \
+    dpkg --add-architecture i386; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates xvfb xauth; \
+    chmod +x /usr/local/bin/install-wine-wow64.sh; \
+    install-wine-wow64.sh "${WINE_VERSION}" /opt/box64-libs
+
+# The arm64 image's own prefix. This Wine runs only in WoW64 mode, which
+# refuses a win32 prefix like the builder's, so it boots a 64-bit one here,
+# natively and with the Wine that will run it. The installed game is then
+# copied in from the builder (prefix-arm64 below): Tribes 2 runs from its own
+# folder and needs nothing the installers put in the registry.
+RUN set -eux; \
+    useradd -m -u 1000 -s /bin/bash wineuser; \
+    install -d -o wineuser -g wineuser /opt/tribes2
+
+USER wineuser
+ENV HOME=/home/wineuser \
+    WINEPREFIX=/opt/tribes2/prefix \
+    WINEDEBUG=-all \
+    WINEDLLOVERRIDES=mscoree=d;mshtml=d
+
+RUN xvfb-run -a /opt/wine-stable/bin/wine wineboot --init \
+    && /opt/wine-stable/bin/wineserver -w
+
+# ---------------------------------------------------------------------------
+# prefix: the finished prefix for each architecture. amd64 uses the builder's
+# own; arm64 has the WoW64 one above, with the builder's game folder in it.
+# ---------------------------------------------------------------------------
+FROM builder AS prefix-amd64
+
+FROM wine-wow64 AS prefix-arm64
+COPY --from=builder --chown=wineuser:wineuser \
+     /opt/tribes2/prefix/drive_c/Dynamix /opt/tribes2/prefix/drive_c/Dynamix
+
+FROM prefix-${TARGETARCH} AS prefix
+
+# ---------------------------------------------------------------------------
+# runtime-arm64: box64 running the x86_64 Wine above, in WoW64 mode.
+# ---------------------------------------------------------------------------
+FROM debian:${DEBIAN_TAG} AS runtime-arm64
+
+# The arm64 builds of the libraries box64 wraps for Wine: it calls these in
+# place of the x86_64 ones, which is most of why emulated Wine is usable. X11
+# is here for winex11.drv and the private Xvfb, FreeType and Fontconfig for
+# Wine's font setup, GnuTLS for secur32/bcrypt.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates xvfb xauth procps \
+        libfreetype6 libfontconfig1 libgnutls30 \
+        libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 \
+        libxinerama1 libxcomposite1 libxfixes3 libxxf86vm1; \
+    rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
+
+# The x86_64 fallback libraries first, so that box64's own copies of any
+# library both provide win.
+COPY --from=wine-wow64 /opt/box64-libs/ /usr/lib/box64-x86_64-linux-gnu/
+COPY --from=box64 /out/ /
+COPY --from=wine-wow64 /opt/wine-stable /opt/wine-stable
+
+# Everything calls plain `wine` and `wineserver`, as on amd64. Without binfmt
+# they have to name box64 themselves. Processes Wine starts from there
+# (wineserver, a wineboot) are x86_64 too, and box64 runs those itself.
+RUN set -eux; \
+    for bin in wine wineserver; do \
+        printf '%s\n' '#!/bin/sh' "exec /usr/local/bin/box64 /opt/wine-stable/bin/${bin} \"\$@\"" \
+            > "/usr/local/bin/${bin}"; \
+        chmod +x "/usr/local/bin/${bin}"; \
+    done; \
+    box64 --version
+
+# No banner on every process Wine starts. STRONGMEM emulates x86's stricter
+# memory ordering where Wine's threads need it: box64's documentation gives it
+# for Pi 4 and Pi 5 to stop Wine hanging. Set it to 0 to trade that for speed.
+ENV BOX64_NOBANNER=1 \
+    BOX64_LOG=0 \
+    BOX64_DYNAREC_STRONGMEM=1
+
+# ---------------------------------------------------------------------------
+# final: the finished prefix on top of the runtime for this architecture, and
+# nothing that only the build used.
+# ---------------------------------------------------------------------------
+FROM runtime-${TARGETARCH}
+
+ENV WINEPREFIX=/opt/tribes2/prefix \
+    WINEDEBUG=-all \
+    WINEDLLOVERRIDES=mscoree=d;mshtml=d \
+    GAME_DIR=/opt/tribes2/prefix/drive_c/Dynamix/Tribes2
+
 RUN set -eux; \
     useradd -m -u 1000 -s /bin/bash wineuser; \
     install -d -o wineuser -g wineuser /opt/tribes2
@@ -189,7 +344,7 @@ USER wineuser
 ENV HOME=/home/wineuser
 
 # The booted prefix, the installed game and the applied patch, in one layer.
-COPY --from=builder --chown=wineuser:wineuser \
+COPY --from=prefix --chown=wineuser:wineuser \
      /opt/tribes2/prefix /opt/tribes2/prefix
 
 # Display for the private Xvfb the entrypoint starts.

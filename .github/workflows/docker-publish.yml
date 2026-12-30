@@ -38,15 +38,6 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Log in to Docker Hub
-        # Skipped on pull requests: forks have no access to the secrets, and a
-        # PR build only needs to prove the image builds and boots.
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Derive tags
         id: meta
         uses: docker/metadata-action@v5
@@ -64,11 +55,12 @@ jobs:
           context: .
           # Always load locally first so the smoke test runs against the exact
           # image that is about to be pushed.
+          platforms: linux/amd64
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=min
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,mode=min,scope=amd64
 
       - name: Smoke test the server
         # Catches the failures that only show up at runtime -- a half-applied
@@ -85,12 +77,124 @@ jobs:
           python3 .github/scripts/t2check.py --port 2323 --password smoketest \
             --game-port 28000
 
-      - name: Push
-        if: github.event_name != 'pull_request'
+  build-arm64:
+    # Built on amd64: the game installers run natively in the amd64 builder
+    # stage, the arm64 stages run under QEMU, and box64 is cross-compiled. The
+    # image goes to the next job as a file, to be tested on real arm64.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/arm64
+          tags: tribes2-dedicated-server:arm64-ci
+          outputs: type=docker,dest=${{ runner.temp }}/t2-arm64.tar
+          cache-from: type=gha,scope=arm64
+          cache-to: type=gha,mode=min,scope=arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t2-arm64
+          path: ${{ runner.temp }}/t2-arm64.tar
+          retention-days: 1
+
+  smoke-arm64:
+    # The same smoke test as amd64, on an arm64 runner, so box64 runs on real
+    # hardware rather than under QEMU. Booting is slower under emulation, hence
+    # the longer timeout.
+    needs: build-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: t2-arm64
+          path: ${{ runner.temp }}
+
+      - name: Smoke test the server
+        run: |
+          set -euo pipefail
+          docker load -i "${{ runner.temp }}/t2-arm64.tar"
+          docker run -d --name t2-smoke \
+            -e TELNET_PASSWORD=smoketest \
+            -e SERVER_NAME="CI smoke test" \
+            -e MAP=Katabatic -e MISSION_TYPE=CTF \
+            -p 2323:2323 -p 28000:28000/udp tribes2-dedicated-server:arm64-ci
+          trap 'docker logs t2-smoke || true; docker rm -f t2-smoke || true' EXIT
+          python3 .github/scripts/t2check.py --port 2323 --password smoketest \
+            --game-port 28000 --timeout 900
+
+  push:
+    # Skipped on pull requests: forks have no access to the secrets, and a PR
+    # build only needs to prove both images build and boot.
+    #
+    # One multi-arch tag for both images, once both have passed their smoke
+    # tests. The layers come from the two builds' caches.
+    needs: [build, smoke-arm64]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Derive tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha,scope=amd64
+            type=gha,scope=arm64
