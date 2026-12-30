@@ -17,7 +17,14 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: from Ubuntu 26.04 the runner ships Docker 29.4, whose
+    # default seccomp profile fails socket() from 32-bit processes with ENOSYS.
+    # The amd64 image runs the 32-bit Wine loader, which dies at once with
+    # "wine: socket : Function not implemented". 24.04 ships Docker 28, which
+    # allows it, as does Docker 29.9. The smoke test runs under the default
+    # profile on purpose, as users' containers do, so pin the runner rather
+    # than pass --security-opt seccomp=unconfined.
+    runs-on: ubuntu-24.04
     # The build downloads a 564 MB installer and then drives two Windows
     # installers under Wine, both of which are watched to settle rather than
     # waited on. It is slow by nature.
